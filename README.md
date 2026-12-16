@@ -135,6 +135,16 @@ partial updates. `LAB_DEPLOY_FORMAT=deb` permits full installation from any
 candidate without a release. A partial update cannot replace embedded client-tools
 or other immutable DEB contents; choose full DEB when those change.
 
+For a Netcup image update, run `release` and then `deploy:netcup` for the
+same candidate. Set `LAB_PARTIAL_SERVICES` to the selected Compose services,
+for example `nginx`. The runner checks the signed `published-images.json`,
+version and service repositories before connecting. The host must already
+have a compatible DEB. The job takes a backup and transfers the signed tools
+plus any selected migration data. The installer pulls each image from GHCR by
+digest, persists the selection and checks health. A failed service health
+check restores that service's previous image. Run `verify:netcup` to check
+the public site. A fresh host needs a full DEB deployment first.
+
 **VMware without release:** let the automatic `build` store the candidate,
 then press `deploy:vmware`. For a full DEB, first press `package:deb`; deployment
 signs that existing package and does not build it implicitly. Partial
@@ -154,8 +164,10 @@ ports and are not run through these alternate tunnel ports. The template has
 independent `TEMPLATE_VMWARE_*` inputs and must not run beside the main application.
 
 Manual `release` publishes versioned images to the local Container Registry and
-GHCR, and delivery files to the local Generic Package Registry and GitHub Release.
-It also publishes native npm/Maven packages to GitHub. Only successful publication
+GHCR, delivery files to the local Generic Package Registry, and npm and Maven
+packages to GitHub Packages. Every version gets a Git tag. A GitHub Release is
+created only for a Debian installer or a standalone CLI ZIP. The application
+installer includes the client tools. Only successful publication
 and release-branch integration trigger consumers. Normal consumer builds are
 automatic; heavy packaging and releases retain their manual gates.
 

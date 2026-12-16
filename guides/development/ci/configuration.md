@@ -36,6 +36,7 @@ fixture pins are versioned; per-installation secrets are file inputs.
 | `LAB_TRUSTED_KEY_FINGERPRINT` | Project/target | Expected DER public-key SHA256, prefixed `sha256:` |
 | `LAB_DEPLOY_FORMAT` | Project/target | `deb` or `partial`; overrides candidate release default |
 | `LAB_PARTIAL_SERVICES` | Project/target | Comma-separated service names from its client-tools policy |
+| `LAB_MOBILE_BUILDS` | Optional per deployment | Published channel builds for partial Netcup API deployments, for example `apk=2,play=3`. Omit to keep existing values. |
 | `LAB_PARTIAL_DATA` | Project/pipeline | Opt-in native migration payload packaging/application |
 | `LAB_EXISTING_INSTALLATION` | Project/target | Default true: complete native backup before changes |
 | `LAB_PREPARE_HOST` | Project/target | Opt-in native Debian host preparation |

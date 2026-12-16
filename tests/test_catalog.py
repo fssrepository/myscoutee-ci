@@ -27,7 +27,7 @@ class CatalogTests(unittest.TestCase):
         self.assertLess(order(data).index('myscoutee-packaging'), order(data).index('myscoutee-backend'))
 
     def test_components_release_triggers_both_frontends(self):
-        self.assertEqual(consumers(read_catalog(),'myscoutee-components'), ['myscoutee','myscoutee-template-frontend'])
+        self.assertEqual(consumers(read_catalog(),'myscoutee-components'), ['myscoutee-frontend','myscoutee-template-frontend'])
 
     def test_cycles_and_unknown_dependencies_fail(self):
         with self.assertRaises(ValueError):

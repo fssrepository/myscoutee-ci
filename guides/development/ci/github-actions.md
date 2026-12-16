@@ -71,3 +71,43 @@ only dispatch, not downstream pipeline success.
 
 References: [workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax),
 [repository events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#repository_dispatch).
+
+## Web and API partial releases
+
+The separate [partial release workflow](../../../.github/workflows/partial.yml)
+runs on a GitHub-hosted Linux runner. The backend and template each pin this
+workflow and invoke it manually from master. Enter the version without the
+leading v. The corresponding tag must point to the exact master commit.
+
+The job uses the product's locked packaging tools and frontend submodule. It
+runs the push routing tests, builds only profilemanagement and nginx, and
+verifies the images by pulling them back from GHCR. The result includes
+published-images.json, app-version.json and the client tools archive.
+
+Set `GHCR_TOKEN` in the product repository's `ghcr-publish` environment.
+Restrict that environment to the master branch. Pass only this named secret
+to the reusable workflow. Before building, it checks that the token belongs
+to the publishing account and has the `write:packages` scope. The account
+also needs write access to both packages. The automatic repository token
+reads dependencies only. A missing publishing token stops the job.
+
+The trusted deployment host verifies the release and signs the partial inventory
+before running scripts/deploy.sh and scripts/verify-remote.sh for Netcup.
+Keep SSH credentials and release signing keys on that host. This path leaves
+the GitLab laboratory scheduler and the installed Debian package unchanged.
+
+### Mobile releases
+
+After publishing and verifying a mobile download, use the same signed Netcup
+partial deployment with `LAB_PARTIAL_SERVICES=profilemanagement` and, for example,
+`LAB_MOBILE_BUILDS=apk=2`. Set this input for that deployment only. Supported
+keys are `apk`, `play`, `huawei` and `ios`. Use commas for multiple channels.
+Zero disables notices for a channel. Omitted channels keep their current values.
+To withdraw a notice, repeat the deployment with the previous number or zero.
+
+The installer validates the input before connecting. After service qualification
+it atomically updates `/etc/<package>/update/mobile-builds.properties` on the
+host. The API reads this directory through its existing read-only mount. For a
+mobile-only release, reuse the active signed image inventory. The installer skips
+an already healthy image and the running API picks up the new values within
+five seconds of mobile traffic. The deployment receipt lists the requested builds.

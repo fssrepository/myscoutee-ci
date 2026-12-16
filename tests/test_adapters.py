@@ -1,4 +1,5 @@
 """Exercise real source transformations without builds or external writes."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -65,7 +66,7 @@ class CandidateTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('git'), 'Native Git Pages integration')
     def test_pages_commit_uses_built_docs_without_cloning_or_source_files(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
-                'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee'}, clear=True):
+                'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee-frontend'}, clear=True):
             root=Path(directory)
             subprocess.run(['git','init','-q',str(root)],check=True)
             (root/'package.json').write_text('{"version":"1.5.0"}\n')
@@ -78,7 +79,7 @@ class CandidateTests(unittest.TestCase):
             docs=root/'built-docs';docs.mkdir()
             (docs/'index.html').write_text('<h1>Pages</h1>')
             (docs/'.nojekyll').touch()
-            archive=candidate.dist/'myscoutee-1.5.1-pages.tar.gz'
+            archive=candidate.dist/'myscoutee-frontend-1.5.1-pages.tar.gz'
             with tarfile.open(archive,'w:gz') as output:
                 for file in docs.iterdir(): output.add(file,arcname=file.name)
             first=candidate.pages_commit(None)
@@ -95,9 +96,9 @@ class CandidateTests(unittest.TestCase):
 
     def test_pages_requires_github_cli_before_preparing_publication(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
-                'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee',
+                'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee-frontend',
                 'CI_PROJECT_ID': '12', 'GH_TOKEN': 'fixture',
-                'LAB_GITHUB_REPOSITORY': 'example/myscoutee'}, clear=True):
+                'LAB_GITHUB_REPOSITORY': 'example/myscoutee-frontend'}, clear=True):
             candidate = Project()
             candidate.release = {'version': '1.5.1', 'pipeline': '42'}
             with patch.object(candidate, 'verify_artifacts'), \
@@ -199,10 +200,18 @@ class CandidateTests(unittest.TestCase):
                     patch.dict(os.environ, {**environment, 'CI_PROJECT_DIR': directory}, clear=True):
                 candidate = Project()
                 candidate.release = {'version': '1.5.1', 'delivery': 'partial'}
-                artifact = candidate.dist / 'client-tools.tar.gz'
+                self.assertEqual(candidate.frontend_dir, 'myscoutee-frontend' if name == 'myscoutee-backend' else 'frontend')
+                package = 'myscoutee' if name == 'myscoutee-backend' else name
+                policy = candidate.root / 'config/packaging/release-project.json'
+                policy.parent.mkdir(parents=True)
+                policy.write_text(json.dumps({'packageName': package}))
+                artifact = candidate.dist / (package + '-client-tools_1.5.1.tar.gz')
                 artifact.write_bytes(b'tested package')
-                deb = candidate.dist / (name + '_1.5.1_amd64.deb')
+                self.assertEqual(candidate.github_release_assets(), [])
+                deb = candidate.dist / (package + '_1.5.1_amd64.deb')
                 deb.write_bytes(b'already packaged DEB')
+                manifest = candidate.dist / (package + '-release_1.5.1.json')
+                manifest.write_text('{}')
                 def command(*args, **kwargs):
                     if 'matching-refs' in str(args): return '[]'
                     if args[:2] == ('git', 'rev-parse'): return 'a' * 40
@@ -223,12 +232,13 @@ class CandidateTests(unittest.TestCase):
                 merge.assert_called_once_with()
                 github_tag.assert_called_once_with(repository, 'v1.5.1')
                 sign_deb.assert_called_once_with()
-                self.assertEqual({c.args[0] for c in upload.call_args_list}, {artifact, deb})
+                self.assertEqual({c.args[0] for c in upload.call_args_list}, {artifact, deb, manifest})
                 self.assertTrue(all('/packages/generic/'+name+'/1.5.1/' in c.args[1] for c in upload.call_args_list))
                 publications = [c.args for c in calls.call_args_list
                                 if c.args[:3] == ('gh', 'release', 'create')]
                 self.assertEqual(len(publications), 1)
-                self.assertIn(artifact, publications[0])
+                self.assertNotIn(artifact, publications[0])
+                self.assertIn(manifest, publications[0])
                 self.assertIn(deb, publications[0])
                 self.assertEqual(publications[0][publications[0].index('--repo') + 1], repository)
                 self.assertFalse(any('public-frontend' in str(c.args) for c in calls.call_args_list))
@@ -261,9 +271,24 @@ class CandidateTests(unittest.TestCase):
                 operations=[c.args for c in calls.call_args_list]
                 self.assertIn(('docker','push',reference),operations)
                 self.assertIn(('docker','pull',reference),operations)
+                self.assertFalse(any(c[:3]==('gh','release','create') for c in operations))
                 self.assertFalse(any(c[:2]==('docker','build') for c in operations))
                 local.assert_called_once_with()
                 self.assertEqual(json.loads((candidate.dist/'published-images.json').read_text())['images'][0]['imageId'],'sha256:built')
+
+    def test_github_assets_exclude_registry_and_build_archives(self):
+        for name,expected in [('myscoutee-client',['myscoutee-client-1.5.1.zip']),
+                              ('myscoutee-client-admin',['myscoutee-client-admin_1.5.1_all.deb']),
+                              ('myscoutee-components',[]),('myscoutee-frontend',[]),
+                              ('myscoutee-base',[]),('myscoutee-packaging',[])]:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(
+                    os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name},clear=True):
+                candidate=Project()
+                candidate.release={'version':'1.5.1'}
+                for suffix in ('-1.5.1-maven.zip','-1.5.1.zip','-1.5.1.tgz','-1.5.1-pages.tar.gz',
+                               '-1.5.1.tar','_1.5.1_all.deb','_1.5.0_all.deb'):
+                    (candidate.dist/(name+suffix)).touch()
+                self.assertEqual([p.name for p in candidate.github_release_assets()],expected)
 
     def test_application_records_separately_released_images_without_rebuilding(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
@@ -355,7 +380,7 @@ class CandidateTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('git'), 'Native Git snapshot integration')
     def test_frontend_snapshot_excludes_generated_docs_and_private_configuration(self):
-        for name in ('myscoutee', 'myscoutee-template-frontend'):
+        for name in ('myscoutee-frontend', 'myscoutee-template-frontend'):
             with self.subTest(project=name), tempfile.TemporaryDirectory() as directory, \
                     patch.dict(os.environ, {'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': name}, clear=True):
                 root = Path(directory)
@@ -411,6 +436,77 @@ class CandidateTests(unittest.TestCase):
                     self.assertEqual(runtime.read_text(),'private'); raise RuntimeError('fixture failure')
             self.assertEqual(runtime.read_text(),'original')
             self.assertEqual(runtime.with_name('images.lock.json').read_text(),'original lock')
+
+
+class NetcupDeploymentTests(unittest.TestCase):
+    def test_partial_uses_published_digests_without_local_docker(self):
+        for name in ('myscoutee-backend', 'myscoutee-template'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(
+                    os.environ, {'CI_PROJECT_DIR':directory, 'CI_PROJECT_NAME':name,
+                                 'LAB_TARGET':'netcup', 'LAB_PARTIAL_SERVICES':'nginx',
+                                 'GITHUB_REPOSITORY_OWNER':'example','CI_PIPELINE_ID':'12'},clear=True):
+                project=Project()
+                project.release={'version':'1.5.1','delivery':'partial'}
+                project.plan_file.write_text(json.dumps(project.release))
+                with self.assertRaisesRegex(ValueError,'Publish this candidate'):
+                    project.deploy()
+                (project.state/'published.json').write_text(json.dumps({'version':'1.5.1'}))
+                package='myscoutee' if name=='myscoutee-backend' else name
+                config=project.root/'config/packaging'
+                config.mkdir(parents=True)
+                policy={'packageName':package,
+                        'clientTools':{'services':[{'name':'nginx','imageService':'web'}]},
+                        'images':[{'service':'web','repository':package+'-nginx','tagSuffix':'prod'}]}
+                (config/'release-project.json').write_text(json.dumps(policy))
+                tools=project.packaging/'client-tools'
+                tools.mkdir(parents=True)
+                (tools/'remote-transport.sh').write_text("""
+remote_transport_setup() { :; }
+remote_transport_cleanup() { :; }
+remote_transport_scp() { echo "scp $*" >> calls; }
+remote_transport_run() { echo "run $*" >> calls; }
+remote_transport_run_root() {
+  echo "root $*" >> calls
+  if [[ "$1" == dpkg-query ]]; then echo "${STATUS:-installed}"; fi
+}
+""")
+                install=project.state/'install.env'
+                install.write_text('REMOTE_HOST_KEY_CHECKING=yes\n')
+                private=project.state/'key'
+                public=project.state/'public'
+                subprocess.run(['openssl','genpkey','-algorithm','Ed25519','-out',private],check=True)
+                subprocess.run(['openssl','pkey','-in',private,'-pubout','-out',public],check=True)
+                der=subprocess.check_output(['openssl','pkey','-in',private,'-pubout','-outform','DER'])
+                os.environ.update(LAB_INSTALL_CONFIG=str(install),LAB_SIGNING_KEY=str(private),
+                    LAB_TRUSTED_PUBLIC_KEY=str(public),
+                    LAB_TRUSTED_KEY_FINGERPRINT='sha256:'+hashlib.sha256(der).hexdigest())
+                (project.dist/(package+'-client-tools_1.5.1.tar.gz')).write_bytes(b'tools')
+                source='ghcr.io/example/'+package+'-nginx'
+                pinned=source+'@sha256:'+'f'*64
+                item={'service':'web','reference':source+':1.5.1-prod','digest':pinned}
+                inventory=project.dist/'published-images.json'
+                calls=project.root/'calls'
+                for ref in (source+':latest',pinned.replace('example/','elsewhere/'),pinned):
+                    item['digest']=ref
+                    inventory.write_text(json.dumps({'version':'1.5.1','images':[item]}))
+                    project.seal_partial()
+                    if ref!=pinned:
+                        with self.assertRaises(subprocess.CalledProcessError):project.deploy()
+                        self.assertFalse(calls.exists())
+                del os.environ['LAB_SIGNING_KEY']
+                with patch.dict(os.environ,{'STATUS':'not-installed'}):
+                    with self.assertRaises(subprocess.CalledProcessError):project.deploy()
+                    self.assertNotIn('backup-production.sh',calls.read_text())
+                calls.unlink()
+                project.deploy()
+                self.assertIn('install-temporary-image.sh install nginx '+pinned,calls.read_text())
+                self.assertNotIn('partial-images.tar',calls.read_text())
+                self.assertNotIn('docker load',calls.read_text())
+                calls.unlink()
+                inventory.write_text('{}')
+                project.record_artifacts()
+                with self.assertRaises(subprocess.CalledProcessError):project.deploy()
+                self.assertFalse(calls.exists())
 
 
 if __name__=='__main__': unittest.main()

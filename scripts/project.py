@@ -62,6 +62,10 @@ class Project:
             expected={'project':self.name,**{k:v for k,v in self.spec.items() if k!='workspace_path'}}
             if local!=expected: raise ValueError('Project CI metadata differs from the pinned catalog; update both together')
         self.kind = self.spec['type']
+        if self.spec.get('frontend'):
+            checkout=Path(self.projects[self.spec['frontend']]['workspace_path'])
+            self.frontend_dir=checkout.relative_to(self.name).as_posix()
+            os.environ['MYSCOUTEE_FRONTEND_DIR']=str(self.root/self.frontend_dir)
         self.state = self.root/'.lab'
         self.dist = self.state/'dist'
         self.state.mkdir(exist_ok=True)
@@ -181,7 +185,7 @@ class Project:
         if self.kind in ('npm','angular-library','frontend'):
             self.npm('.', 'ci','--ignore-scripts','--no-audit','--no-fund')
         if self.kind == 'application':
-            for directory in ('frontend','config/packaging','tests/e2e','tests/qa'):
+            for directory in (self.frontend_dir,'config/packaging','tests/e2e','tests/qa'):
                 if (self.root/directory/'package-lock.json').exists():
                     self.npm(directory,'ci','--ignore-scripts','--no-audit','--no-fund')
         if self.kind == 'go-image':
@@ -205,7 +209,8 @@ class Project:
         if event_type in ('npm','angular-library'):
             package=required('LAB_UPSTREAM_PACKAGE')
             changed=False
-            for directory in ('.','frontend','config/packaging','tests/e2e','tests/qa'):
+            directories=('.',self.frontend_dir,'config/packaging','tests/e2e','tests/qa') if self.kind=='application' else ('.',)
+            for directory in directories:
                 path=self.root/directory/'package.json'
                 if not path.exists(): continue
                 data=json.loads(path.read_text())
@@ -224,8 +229,8 @@ class Project:
             revision=required('LAB_UPSTREAM_REVISION')
             if not re.fullmatch(r'[a-f0-9]{40}',revision): raise ValueError('Invalid frontend commit')
             url=required('LAB_SOURCE_BASE').rstrip('/')+'/'+upstream+'.git'
-            self.cmd('git','fetch',url,revision,cwd=self.root/'frontend')
-            self.cmd('git','checkout','--detach',revision,cwd=self.root/'frontend')
+            self.cmd('git','fetch',url,revision,cwd=self.root/self.frontend_dir)
+            self.cmd('git','checkout','--detach',revision,cwd=self.root/self.frontend_dir)
         elif event_type in ('go-image','nginx-image'):
             image=required('LAB_UPSTREAM_IMAGE')
             if not re.fullmatch(r'[a-z0-9./:_-]+@sha256:[a-f0-9]{64}',image): raise ValueError('Dependency image must be digest-pinned')
@@ -278,7 +283,7 @@ class Project:
             support=Path(required('LAB_MICROSERVICES_SOURCE')).resolve()
             self.cmd('bash',support/'tools/run-backend-junit.sh','standard')
             self.cmd(str(support/'gradlew'),'--no-daemon',':bootstrap-tests:test')
-            self.npm('frontend','test','--','--watch=false')
+            self.npm(self.frontend_dir,'test','--','--watch=false')
             self.packaging_command('seed-parity')
         elif self.kind=='nginx-image':
             image=required('LAB_IMAGE_NAMESPACE').rstrip('/')+'/'+self.name+':'+self.release['version']
@@ -301,7 +306,7 @@ class Project:
             self.cmd('npm','--prefix','.','run','build:github',
                 env=dict(os.environ,MYSCOUTEE_VERSION=self.release['previous']))
         elif self.kind=='java-base': self.cmd('./gradlew','--no-daemon','--parallel','publishRelease','releaseArchive','-x','test',cwd=self.root/'server')
-        elif self.kind=='java-client': self.cmd('./gradlew','--no-daemon','releaseArchive','distZip','distTar','-x','test')
+        elif self.kind=='java-client': self.cmd('./gradlew','--no-daemon','releaseArchive','distZip','-x','test')
         elif self.kind=='python-deb':
             self.cmd('python3','guides/manuals/build_pdf.py')
             self.cmd('bash','packaging/build_deb.sh')
@@ -428,7 +433,6 @@ class Project:
                     if path.is_file(): shutil.copy2(path,self.dist/path.name)
         elif self.kind=='frontend':
             self.cmd('tar','-czf',self.dist/(self.name+'-'+version+'-pages.tar.gz'),'-C','docs','.')
-            self.cmd('tar','-czf',self.dist/(self.name+'-'+version+'-frontend.tar.gz'),'-C','prod','.')
         elif self.kind in ('source','legacy-source','ci'):
             self.cmd('git','archive','--format=tar.gz','--prefix='+self.name+'-'+version+'/',
                      '-o',self.dist/(self.name+'-'+version+'.tar.gz'),'HEAD')
@@ -551,16 +555,34 @@ class Project:
             images.append(image)
         (self.state/'images.json').write_text(json.dumps(images,indent=2)+'\n')
 
-    def verify_artifacts(self):
+    def verify_artifacts(self, *, local_images=True):
         record=json.loads((self.state/'artifact-manifest.json').read_text())
         for item in record['files']:
             if digest(self.dist/item['name'])!=item['sha256']: raise ValueError('Artifact changed after packaging: '+item['name'])
+        if not local_images: return
         for filename in ('images.json','kvm-images.json'):
             path=self.state/filename
             if path.exists():
                 for image in json.loads(path.read_text()):
                     actual=self.cmd('docker','image','inspect','--format','{{.Id}}',image['reference'],capture=True)
                     if actual!=image['imageId']: raise ValueError('Image changed after build; refusing publication/deploy')
+
+    def github_release_assets(self):
+        """Only standalone downloads need a GitHub Release in addition to the tag."""
+        version=self.release['version']
+        if self.kind=='application':
+            name=json.loads((self.root/'config/packaging/release-project.json').read_text())['packageName']
+            deb=f'{name}_{version}_amd64.deb'
+            if not (self.dist/deb).is_file(): return []
+            names=[deb,deb+'.sha256',f'{name}-release_{version}.json',
+                   'release-public.pem','myscoutee-update.json']
+        elif self.kind=='python-deb':
+            names=[p.name for p in sorted(self.dist.glob(f'*_{version}_*.deb'))]
+        elif self.kind=='java-client':
+            names=[f'{self.name}-{version}.zip']
+        else:
+            return []
+        return [self.dist/name for name in names if (self.dist/name).is_file()]
 
     def release_phase(self):
         if required('CI_COMMIT_BRANCH')!=required('CI_DEFAULT_BRANCH'):
@@ -642,11 +664,10 @@ class Project:
         description=''  # Release prose is edited later on GitHub; never a publication prerequisite.
         api('POST',f'/projects/{project_id}/releases',{'tag_name':tag,'name':self.spec.get('release_name',self.name)+' '+self.release['version'],
             'description':description, 'assets':{'links':links}})
-        notes=self.state/'release-notes.md'
-        notes.write_text(description)
-        assets=[p for p in sorted(self.dist.iterdir()) if p.is_file()]
-        self.cmd('gh','release','create',tag,*assets,'--repo',repository,
-            '--verify-tag','--title',self.spec.get('release_name',self.name)+' '+self.release['version'],'--notes-file',notes)
+        assets=self.github_release_assets()
+        if assets:
+            self.cmd('gh','release','create',tag,*assets,'--repo',repository,
+                '--verify-tag','--title',self.spec.get('release_name',self.name)+' '+self.release['version'],'--notes',description)
         (self.state/'published.json').write_text(json.dumps({'revision':revision,'tag':tag,'version':self.release['version']},indent=2)+'\n')
         self.merge_release()
 
@@ -806,15 +827,21 @@ class Project:
 
     def deploy(self):
         if self.kind!='application': raise ValueError('This product has no application deployment')
-        self.verify_artifacts()
-        if required('LAB_TARGET')=='monolith' and os.environ.get('LAB_MONOLITH_MODE','ssh')=='compose':
+        target=required('LAB_TARGET')
+        delivery=os.environ.get('LAB_DEPLOY_FORMAT',self.release['delivery'])
+        remote_images=target=='netcup' and delivery=='partial'
+        if remote_images:
+            receipt=self.state/'published.json'
+            if not receipt.exists() or json.loads(receipt.read_text())['version']!=self.release['version']:
+                raise ValueError('Publish this candidate to GHCR before a partial Netcup deployment')
+        self.verify_artifacts(local_images=not remote_images)
+        if target=='monolith' and os.environ.get('LAB_MONOLITH_MODE','ssh')=='compose':
             from monolith import deploy
             deploy(self)
             return
-        delivery=os.environ.get('LAB_DEPLOY_FORMAT',self.release['delivery'])
         if delivery not in ('deb','partial'): raise ValueError('LAB_DEPLOY_FORMAT must be deb or partial')
         os.environ['LAB_DEPLOY_FORMAT']=delivery
-        if required('LAB_TARGET')!='kvm':
+        if target!='kvm' and not remote_images:
             if delivery=='deb': self.sign_deb()
             else:
                 # Existing partial installer supports local image IDs. A local
@@ -828,7 +855,7 @@ class Project:
                 self.cmd('docker','save','-o',self.dist/'partial-images.tar',*[i['reference'] for i in images])
                 (self.dist/'partial-images.json').write_text(json.dumps({'images':images},indent=2)+'\n')
                 self.seal_partial()
-        if required('LAB_TARGET')=='kvm':
+        if target=='kvm':
             with self.kvm_runtime():
                 from infra_assets import check
                 check(self)

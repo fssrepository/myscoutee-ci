@@ -1,0 +1,116 @@
+name: Build and publish the web and API partial update
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+    secrets:
+      GHCR_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment: ghcr-publish
+    concurrency:
+      group: partial-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      MYSCOUTEE_VERSION: ${{ inputs.version }}
+      PACKAGING: config/packaging/node_modules/@fssrepository/myscoutee-packaging
+    steps:
+      - name: Check GHCR publishing credentials before the build
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        shell: python
+        run: |
+          import http.client, json, os
+          token = os.environ.get("GHCR_TOKEN")
+          if not token:
+              raise SystemExit("Set GHCR_TOKEN in the product's ghcr-publish environment.")
+          github = http.client.HTTPSConnection("api.github.com", timeout=20)
+          github.request("GET", "/user", headers={"Authorization": "Bearer " + token, "User-Agent": "myscoutee-ci"})
+          response = github.getresponse()
+          if response.status != 200:
+              raise SystemExit(f"GitHub could not validate GHCR_TOKEN (HTTP {response.status}).")
+          if json.load(response)["login"].lower() != os.environ["GITHUB_REPOSITORY_OWNER"].lower():
+              raise SystemExit("GHCR_TOKEN belongs to a different package owner.")
+          scopes = response.getheader("X-OAuth-Scopes", "")
+          if "write:packages" not in {scope.strip() for scope in scopes.split(",")}:
+              raise SystemExit("GHCR_TOKEN needs the write:packages scope.")
+          print("GHCR_TOKEN verified for the package owner with write:packages.")
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Check that the release tag names this checkout
+        run: |
+          set -euo pipefail
+          [[ "$MYSCOUTEE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git ls-remote origin "refs/tags/v$MYSCOUTEE_VERSION" | cut -f1)" = "$GITHUB_SHA"
+          front=$(git config -f .gitmodules submodule.frontend.path)
+          test "$(jq -r .version "$front/package.json")" = "$MYSCOUTEE_VERSION"
+          echo "FRONTEND=$front" >> "$GITHUB_ENV"
+          echo "MYSCOUTEE_DIST_DIR=$RUNNER_TEMP/partial" >> "$GITHUB_ENV"
+          echo "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS=$(jq -er .variables.MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS config/ci/project.json)" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          registry-url: https://npm.pkg.github.com
+          scope: '@fssrepository'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install locked packages
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          npm --prefix config/packaging ci --ignore-scripts --no-audit --no-fund
+          npm --prefix "$FRONTEND" ci --no-audit --no-fund
+      - name: Build production assets and verify delivery routing
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BUILD_IMAGES: 'false'
+        run: |
+          npm --prefix config/packaging run release -- build-production
+          (cd server && ./gradlew :projects:profile:standardTest --tests '*MobileBuildResponseAdviceTest' --tests '*HuaweiPushDeliveryTest' --tests '*AppleFirebasePushDeliveryTest' --tests '*AccountNotificationServiceTest' --tests '*NotificationDeliveryDecisionTest' --tests '*NotificationOutbox*Test')
+          npm --prefix config/packaging run client-tools
+      - name: Build only the API and frontend
+        run: |
+          set -euo pipefail
+          test -s "$FRONTEND/prod/app-version.json"
+          test "$(jq -r .gitSha "$FRONTEND/prod/app-version.json")" = "$(git -C "$FRONTEND" rev-parse --short=12 HEAD)"
+          cp "$FRONTEND/prod/app-version.json" "$MYSCOUTEE_DIST_DIR/"
+          test ! -e server/.env.secrets && touch server/.env.secrets
+          MYSCOUTEE_PACKAGING_PROJECT_ROOT="$PWD" python3 "$PACKAGING/release/build/render-nginx-routes.py"
+          docker compose -f server/docker-compose-prod.yml build profilemanagement nginx
+      - name: Publish with the package publisher and pull back both images
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin "refs/tags/v$MYSCOUTEE_VERSION" | cut -f1)" = "$GITHUB_SHA"
+          # Restrict the publisher's inventory without changing the product or the client archive.
+          scope="$RUNNER_TEMP/partial-policy/config/packaging"
+          mkdir -p "$scope/release"
+          cp config/packaging/release/settings.json "$scope/release/"
+          jq -e '.images |= map(select(.service == "profilemanagement" or .service == "nginx")) | select(.images | length == 2)' \
+            config/packaging/release-project.json > "$scope/release-project.json"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_REPOSITORY_OWNER" --password-stdin
+          MYSCOUTEE_PACKAGING_PROJECT_ROOT="$RUNNER_TEMP/partial-policy" bash "$PACKAGING/release/build/publish-images.sh"
+          jq -r '.images[].digest' "$MYSCOUTEE_DIST_DIR/published-images.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: partial-${{ inputs.version }}
+          path: ${{ env.MYSCOUTEE_DIST_DIR }}/
+          if-no-files-found: error
+          retention-days: 14
