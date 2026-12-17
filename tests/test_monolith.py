@@ -13,7 +13,7 @@ class MonolithTests(unittest.TestCase):
         for product in ('myscoutee-backend', 'myscoutee-template'):
             with self.subTest(product=product), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                services = ['profilemanagement', 'nginx', 'minio', 'mcp']
+                services = ['server', 'nginx', 'minio', 'mcp']
                 if product == 'myscoutee-backend': services += ['registry', 'payment-simulator']
                 spec = {'project': product + '-ci-monolith', 'compose': 'server/docker-compose.e2e.yml',
                         'images': {name: name for name in services},
@@ -23,7 +23,7 @@ class MonolithTests(unittest.TestCase):
                 source.write_text(json.dumps(spec))
                 for relative in ('server/docker/scripts/prepare_dev_runtime_directories.sh',
                                  'server/docker/scripts/ensure_operator_configuration_master_key.sh',
-                                 'server/docker/images/profilemanagement/e2e/entrypoint.sh'):
+                                 'server/docker/images/server/java/e2e/entrypoint.sh'):
                     path = root / relative
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text('#!/bin/sh\nexit 0\n')
@@ -36,7 +36,7 @@ class MonolithTests(unittest.TestCase):
                 (state / 'images.json').write_text(json.dumps(inventory))
                 config = {'services': {name: {} for name in {*spec['images'], 'stun'}},
                           'volumes': {'operator-configuration': {}}, 'networks': {}}
-                config['services']['profilemanagement'] = {'environment': {'MEMBER_USER': 'fixture-user'}, 'volumes': [
+                config['services']['server'] = {'environment': {'MEMBER_USER': 'fixture-user'}, 'volumes': [
                     {'type': 'volume', 'source': 'operator-configuration', 'target': '/etc/myscoutee/configuration'}]}
                 commands = []
                 class Candidate:
@@ -55,7 +55,7 @@ class MonolithTests(unittest.TestCase):
                 deploy(candidate)
                 rendered = json.loads((state / 'monolith.compose.json').read_text())
                 initializer = rendered['services']['runtime-directories']
-                api = rendered['services']['profilemanagement']
+                api = rendered['services']['server']
                 self.assertEqual(initializer['network_mode'], 'none')
                 self.assertEqual(initializer['environment']['MYSCOUTEE_RUNTIME_UID'], '10001')
                 self.assertEqual([v['source'] for v in initializer['volumes'] if v['type'] == 'volume'], ['operator-configuration'])

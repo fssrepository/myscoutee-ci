@@ -6,7 +6,7 @@
     "sha256": "5a780463754750aeac46b6baf09b125a0277ff8c4220780ccb40cb8b0ff227ac"
   },
   "agents": {
-    "backend-kvm": {"project": "myscoutee-backend", "environment": "kvm", "namespace": "myscoutee-msc121"},
+    "backend-kvm": {"project": "myscoutee-backend", "environment": "kvm", "namespace": "myscoutee-backend"},
     "template-kvm": {"project": "myscoutee-template", "environment": "kvm", "namespace": "myscoutee-template"}
   }
 }

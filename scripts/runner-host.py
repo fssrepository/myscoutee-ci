@@ -173,7 +173,9 @@ def apply(config):
         run('systemctl','stop',SERVICE) if UNIT.exists() else None
         run('python3',ROOT/'scripts/build-runner.py','--prepare-only',cwd=ROOT)
         support=config['RUNNER_MICROSERVICES_DIR']/'tools/host.py'
-        if not Path('/var/lib/myscoutee-msc121-host/inventory.json').exists():
+        host_inventory=run('python3',support,'inventory-path',cwd=config['RUNNER_APPLICATION_DIR'],
+                      capture_output=True,text=True).stdout.strip()
+        if not Path(host_inventory).is_file():
             run('python3',support,'install','--user',identity.pw_name,cwd=config['RUNNER_APPLICATION_DIR'])
         run('usermod','-a','-G','docker,libvirt',identity.pw_name)
         for directory in [config['RUNNER_HOME'],config['RUNNER_STATE_DIR'],*config['RUNNER_KVM_STATE_DIRS']]:

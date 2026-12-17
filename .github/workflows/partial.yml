@@ -82,7 +82,7 @@ jobs:
           BUILD_IMAGES: 'false'
         run: |
           npm --prefix config/packaging run release -- build-production
-          (cd server && ./gradlew :projects:profile:standardTest --tests '*MobileBuildResponseAdviceTest' --tests '*HuaweiPushDeliveryTest' --tests '*AppleFirebasePushDeliveryTest' --tests '*AccountNotificationServiceTest' --tests '*NotificationDeliveryDecisionTest' --tests '*NotificationOutbox*Test')
+          (cd server/app/java && ./gradlew :standardTest --tests '*MobileBuildResponseAdviceTest' --tests '*HuaweiPushDeliveryTest' --tests '*AppleFirebasePushDeliveryTest' --tests '*AccountNotificationServiceTest' --tests '*NotificationDeliveryDecisionTest' --tests '*NotificationOutbox*Test')
           npm --prefix config/packaging run client-tools
       - name: Build only the API and frontend
         run: |
@@ -92,7 +92,7 @@ jobs:
           cp "$FRONTEND/prod/app-version.json" "$MYSCOUTEE_DIST_DIR/"
           test ! -e server/.env.secrets && touch server/.env.secrets
           MYSCOUTEE_PACKAGING_PROJECT_ROOT="$PWD" python3 "$PACKAGING/release/build/render-nginx-routes.py"
-          docker compose -f server/docker-compose-prod.yml build profilemanagement nginx
+          docker compose -f server/docker-compose-prod.yml build server nginx
       - name: Publish with the package publisher and pull back both images
         env:
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
@@ -103,7 +103,7 @@ jobs:
           scope="$RUNNER_TEMP/partial-policy/config/packaging"
           mkdir -p "$scope/release"
           cp config/packaging/release/settings.json "$scope/release/"
-          jq -e '.images |= map(select(.service == "profilemanagement" or .service == "nginx")) | select(.images | length == 2)' \
+          jq -e '.images |= map(select(.service == "server" or .service == "nginx")) | select(.images | length == 2)' \
             config/packaging/release-project.json > "$scope/release-project.json"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_REPOSITORY_OWNER" --password-stdin
           MYSCOUTEE_PACKAGING_PROJECT_ROOT="$RUNNER_TEMP/partial-policy" bash "$PACKAGING/release/build/publish-images.sh"

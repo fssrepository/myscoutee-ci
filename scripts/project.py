@@ -114,15 +114,22 @@ class Project:
     def packaging_command(self, *args):
         self.npm('config/packaging', 'run', *args)
 
+    def checkout_submodules(self, root, spec):
+        for role in ('frontend','server'):
+            project=spec.get(role)
+            if not project: continue
+            key='frontend' if role=='frontend' else project
+            url=required('LAB_SOURCE_BASE').rstrip('/')+'/'+project+'.git'
+            self.cmd('git','config','submodule.'+key+'.url',url,cwd=root)
+        self.cmd('git','-c','credential.helper=','submodule','update','--init','--recursive',cwd=root)
+
     def prepare(self):
         # Pipeline trees are isolated; .lab never becomes a release source file.
         exclude = Path(self.cmd('git','rev-parse','--git-path','info/exclude',capture=True))
         if not exclude.is_absolute(): exclude = self.root/exclude
         exclude.parent.mkdir(parents=True,exist_ok=True)
         with exclude.open('a') as stream: stream.write('\n/.lab/\n')
-        if self.spec.get('frontend'):
-            self.cmd('git','config','submodule.frontend.url',required('LAB_SOURCE_BASE').rstrip('/')+'/'+self.spec['frontend']+'.git')
-        self.cmd('git','-c','credential.helper=','submodule','update','--init','--recursive')
+        self.checkout_submodules(self.root, self.spec)
         baseline = os.environ.get('LAB_BASE_VERSION')
         if not baseline and (self.root/'VERSION').exists(): baseline=(self.root/'VERSION').read_text().strip()
         if not baseline and (self.root/'package.json').exists(): baseline=json.loads((self.root/'package.json').read_text()).get('version')
@@ -132,6 +139,13 @@ class Project:
         if not baseline: baseline='0.0.0'
         title = os.environ.get('CI_COMMIT_TITLE','').split('\n')[0]
         level = release_kind(title) or os.environ.get('LAB_RELEASE_LEVEL','patch')
+        # Application checkouts can already name the next patch so that the
+        # frontend and KVM runtime report the same version before publication.
+        if (stable and level=='patch' and self.kind in ('frontend','application')
+                and not os.environ.get('LAB_BASE_VERSION')):
+            tagged=plan('0.0.0',tags,'release: patch')
+            if baseline==tagged['version']:
+                baseline=tagged['previous']
         self.release = plan(baseline,tags,'release: '+level)
         self.release.update(project=self.name, type=self.kind,
                             source=self.cmd('git','rev-parse','HEAD',capture=True),
@@ -148,7 +162,7 @@ class Project:
                 path.write_text(json.dumps(data,indent=2)+'\n')
         if (self.root/'VERSION').exists(): (self.root/'VERSION').write_text(self.release['version']+'\n')
         if self.kind == 'java-base':
-            path=self.root/'server/gradle.properties'
+            path=self.root/'server/java/gradle.properties'
             path.write_text(re.sub(r'^version=.*$', 'version='+self.release['version'],path.read_text(),flags=re.M))
         if self.kind=='application':
             path=self.root/'server/.env'
@@ -173,6 +187,8 @@ class Project:
             target=self.root.parent/name
             if not target.exists(): self.cmd('git','-c','credential.helper=','clone',required('LAB_SOURCE_BASE').rstrip('/')+'/'+name+'.git',target)
             self.cmd('git','checkout','--detach',revision,cwd=target)
+            if self.projects[name]['type']=='application':
+                self.checkout_submodules(target, self.projects[name])
 
     def dependencies(self):
         self.consume_upstream()
@@ -221,16 +237,17 @@ class Project:
                         self.npm(directory,'install','--package-lock-only','--ignore-scripts','--no-audit','--no-fund')
             if not changed: raise ValueError('Upstream npm package is not declared by consumer')
         elif event_type=='java-base':
-            path=self.root/'server/gradle/libs.versions.toml'
+            path=self.root/'java/gradle/libs.versions.toml'
             text,count=re.subn(r'^base\s*=\s*"[^"]+"',f'base = "{version}"',path.read_text(),flags=re.M)
             if count!=1: raise ValueError('Expected exactly one base version owner')
             path.write_text(text)
-        elif event_type=='frontend':
+        elif event_type=='frontend' or upstream==self.spec.get('server'):
+            checkout=Path(self.projects[upstream]['workspace_path']).relative_to(self.name)
             revision=required('LAB_UPSTREAM_REVISION')
-            if not re.fullmatch(r'[a-f0-9]{40}',revision): raise ValueError('Invalid frontend commit')
+            if not re.fullmatch(r'[a-f0-9]{40}',revision): raise ValueError('Invalid submodule commit')
             url=required('LAB_SOURCE_BASE').rstrip('/')+'/'+upstream+'.git'
-            self.cmd('git','fetch',url,revision,cwd=self.root/self.frontend_dir)
-            self.cmd('git','checkout','--detach',revision,cwd=self.root/self.frontend_dir)
+            self.cmd('git','fetch',url,revision,cwd=self.root/checkout)
+            self.cmd('git','checkout','--detach',revision,cwd=self.root/checkout)
         elif event_type in ('go-image','nginx-image'):
             image=required('LAB_UPSTREAM_IMAGE')
             if not re.fullmatch(r'[a-z0-9./:_-]+@sha256:[a-f0-9]{64}',image): raise ValueError('Dependency image must be digest-pinned')
@@ -276,7 +293,7 @@ class Project:
         elif self.kind=='frontend': self.npm('.','test','--','--watch=false')
         elif self.kind=='go-image':
             self.cmd('go','test','-race',*(['-p','1'] if self.name=='myscoutee-registry' else []),'./...')
-        elif self.kind=='java-base': self.cmd('./gradlew','--no-daemon','--parallel','check',cwd=self.root/'server')
+        elif self.kind=='java-base': self.cmd('./gradlew','--no-daemon','--parallel','check',cwd=self.root/'server/java')
         elif self.kind=='java-client': self.cmd('./gradlew','--no-daemon','check')
         elif self.kind=='python-deb': self.cmd('python3','-m','unittest','discover','-s','tests','-v')
         elif self.kind=='application':
@@ -305,7 +322,7 @@ class Project:
             # Pages reflects the released source version, not the next candidate.
             self.cmd('npm','--prefix','.','run','build:github',
                 env=dict(os.environ,MYSCOUTEE_VERSION=self.release['previous']))
-        elif self.kind=='java-base': self.cmd('./gradlew','--no-daemon','--parallel','publishRelease','releaseArchive','-x','test',cwd=self.root/'server')
+        elif self.kind=='java-base': self.cmd('./gradlew','--no-daemon','--parallel','publishRelease','releaseArchive','-x','test',cwd=self.root/'server/java')
         elif self.kind=='java-client': self.cmd('./gradlew','--no-daemon','releaseArchive','distZip','-x','test')
         elif self.kind=='python-deb':
             self.cmd('python3','guides/manuals/build_pdf.py')
@@ -427,7 +444,7 @@ class Project:
                 self.cmd('tar','-czf',self.dist/'partial-data.tar.gz','-C',self.dist,'partial-data')
         elif self.kind in ('java-base','java-client','python-deb'):
             import shutil
-            patterns={'java-base':['server/build/releases/*'], 'java-client':['build/releases/*','build/distributions/*','build/libs/*.jar'], 'python-deb':['dist/*.deb']}[self.kind]
+            patterns={'java-base':['server/java/build/releases/*'], 'java-client':['build/releases/*','build/distributions/*','build/libs/*.jar'], 'python-deb':['dist/*.deb']}[self.kind]
             for pattern in patterns:
                 for path in self.root.glob(pattern):
                     if path.is_file(): shutil.copy2(path,self.dist/path.name)
@@ -438,8 +455,7 @@ class Project:
                      '-o',self.dist/(self.name+'-'+version+'.tar.gz'),'HEAD')
         if self.spec.get('terraform_module'):
             spec=self.spec['terraform_module']
-            module_version=spec.get('version',version)
-            terraform_module.package(self.root,spec,module_version,self.dist/terraform_module.filename(spec,module_version))
+            terraform_module.package(self.root,spec,version,self.dist/terraform_module.filename(spec,version))
         self.record_artifacts()
 
         if self.spec.get('terraform_module'):
@@ -454,7 +470,7 @@ class Project:
             print('Terraform module registry publication requires the protected default branch; candidate retained.')
             return
         spec=self.spec['terraform_module']
-        version=spec.get('version',self.release['version'])
+        version=self.release['version']
         terraform_module.publish(self.dist/terraform_module.filename(spec,version),
             spec,version,required('CI_API_V4_URL'),required('CI_PROJECT_ID'),
             required('CI_JOB_TOKEN'),job_token=True)
@@ -643,7 +659,7 @@ class Project:
             if self.release['delivery']=='partial': self.seal_partial()
         if self.spec.get('terraform_module'):
             spec=self.spec['terraform_module']
-            module_version=spec.get('version',self.release['version'])
+            module_version=self.release['version']
             terraform_module.publish(self.dist/terraform_module.filename(spec,module_version),
                 spec,module_version,required('CI_API_V4_URL'),project_id,
                 os.environ.get('CI_JOB_TOKEN') or required('LAB_RELEASE_TOKEN'),bool(os.environ.get('CI_JOB_TOKEN')))
@@ -872,6 +888,20 @@ class Project:
             restore(self)
             self.cmd('python3',support/'tools/vm.py','start')
 
+    def infra_verify(self):
+        if self.kind!='application': raise ValueError('Infrastructure requires an application')
+        with self.kvm_runtime(infrastructure=True):
+            support=Path(required('LAB_MICROSERVICES_SOURCE'))
+            from infra_assets import restore
+            restore(self)
+            self.cmd('python3',support/'tools/vm.py','verify')
+
+    def infra_destroy(self):
+        if self.kind!='application': raise ValueError('Infrastructure requires an application')
+        with self.kvm_runtime(infrastructure=True):
+            support=Path(required('LAB_MICROSERVICES_SOURCE'))
+            self.cmd('python3',support/'tools/vm.py','destroy')
+
     def cluster(self):
         if not (self.state/'deployed-kvm.json').exists(): raise ValueError('Deploy the KVM candidate first')
         from kubernetes import install
@@ -980,7 +1010,7 @@ class Project:
 def main():
     os.umask(0o077)
     phase=sys.argv[1]
-    if phase not in ('prepare','dependencies','test','build','infra_start','cluster','kvm','package','deb','release','downstream','deploy','verify','pages'):
+    if phase not in ('prepare','dependencies','test','build','infra_start','infra_verify','infra_destroy','cluster','kvm','package','deb','release','downstream','deploy','verify','pages'):
         raise ValueError('Unknown pipeline phase')
     project=Project()
     if phase!='prepare' and project.release is None: raise ValueError('Prepare phase has not completed')

@@ -80,7 +80,7 @@ workflow and invoke it manually from master. Enter the version without the
 leading v. The corresponding tag must point to the exact master commit.
 
 The job uses the product's locked packaging tools and frontend submodule. It
-runs the push routing tests, builds only profilemanagement and nginx, and
+runs the push routing tests, builds only server and nginx, and
 verifies the images by pulling them back from GHCR. The result includes
 published-images.json, app-version.json and the client tools archive.
 
@@ -99,7 +99,7 @@ the GitLab laboratory scheduler and the installed Debian package unchanged.
 ### Mobile releases
 
 After publishing and verifying a mobile download, use the same signed Netcup
-partial deployment with `LAB_PARTIAL_SERVICES=profilemanagement` and, for example,
+partial deployment with `LAB_PARTIAL_SERVICES=server` and, for example,
 `LAB_MOBILE_BUILDS=apk=2`. Set this input for that deployment only. Supported
 keys are `apk`, `play`, `huawei` and `ios`. Use commas for multiple channels.
 Zero disables notices for a channel. Omitted channels keep their current values.

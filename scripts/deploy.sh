@@ -16,8 +16,8 @@ package="$(jq -er .packageName config/packaging/release-project.json)"
 dist="$state/dist"
 mobile_builds="${LAB_MOBILE_BUILDS:-}"
 if [[ -n "$mobile_builds" ]]; then
-  [[ "$target" == netcup && "$delivery" == partial && ",${LAB_PARTIAL_SERVICES:-}," == *,profilemanagement,* ]] || {
-    echo 'Mobile build settings require a partial Netcup deployment of profilemanagement.' >&2
+  [[ "$target" == netcup && "$delivery" == partial && ",${LAB_PARTIAL_SERVICES:-}," == *,server,* ]] || {
+    echo 'Mobile build settings require a partial Netcup deployment of server.' >&2
     exit 2
   }
   python3 "$scripts/mobile_builds.py" --check "$mobile_builds"
@@ -112,7 +112,10 @@ else
       # Product data migrations are separately supplied by the existing owner.
       remote_transport_scp "$dist/partial-data.tar.gz" "$remote/partial-data.tar.gz"
       remote_transport_run tar -xzf "$remote/partial-data.tar.gz" -C "$remote"
-      remote_transport_run_root "/opt/$package/packaging/scripts/myscoutee-compose.sh" stop profilemanagement
+      api_container="$(jq -er '.images[] | select(.service=="server") | .container' config/packaging/release-project.json)"
+      api_service="$(remote_transport_run_root docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$api_container")"
+      [[ "$api_service" == server || "$api_service" == profilemanagement ]] || { echo 'Unexpected API service.' >&2; exit 1; }
+      remote_transport_run_root "/opt/$package/packaging/scripts/myscoutee-compose.sh" stop "$api_service"
       remote_transport_run_root bash "$remote/partial-data/apply-partial-release-data.sh" "$remote/partial-data"
     fi
     for service in "${services[@]}"; do

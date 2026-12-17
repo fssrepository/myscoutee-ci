@@ -161,7 +161,7 @@ def restore(candidate):
     # Use the published module, with the source digest verified against the
     # pinned checkout. A matching private cache avoids downloading it again.
     spec=json.loads((support/'config/ci/project.json').read_text())['terraform_module']
-    version=spec.get('version',candidate.release['version'])
+    version=candidate.release['version']
     expected=state/'tools'/('expected-'+terraform_module.filename(spec,version))
     terraform_module.package(support,spec,version,expected)
     module=state/'tools'/terraform_module.filename(spec,version)

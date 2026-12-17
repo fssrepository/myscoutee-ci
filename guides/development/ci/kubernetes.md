@@ -14,11 +14,33 @@ An existing local state is rejected when selecting GitLab until an operator
 explicitly migrates it; no silent resource adoption or state migration occurs.
 Backend/template declarations live in their own `config/ci/variables.json`.
 
-Backend and template share the published `labkvm/libvirt` source module, not a
+Backend and template share the published `myscoutee-kvm/libvirt` source module, not a
 VM or state. Each owns `config/microservices/deploy/runtime.json` plus its
 `config/ci/kvm.json` overrides (VM name, network, memory and ports). Identical
-state names such as `kvm` are scoped to different GitLab projects. Module version
-is declared by the microservices project, independently of the application version.
+state names such as `kvm` are scoped to different GitLab projects. The module version
+matches the application release. Both products use the same archive for 1.5.2.
+
+## Checking a clean build
+
+The backend uses `myscoutee-backend` locally and `myscoutee-backend-ci` in CI.
+The template uses `myscoutee-template` and `myscoutee-template-ci`. Each
+application has its own GitLab project and HTTP state named `kvm`. Keep the
+runner's private state directory on the same host across jobs. It owns the SSH
+key and the cloud-init image referenced by Terraform.
+
+After the prepare and dependency steps, run the following phases from the same
+application checkout with the same CI identity, environment and state root.
+
+```sh
+python3 ../myscoutee-ci/scripts/project.py infra_start
+python3 ../myscoutee-ci/scripts/project.py infra_verify
+```
+
+Verification checks the guest schema, K3s API and node readiness and requires
+a second Terraform plan with no changes. For an explicitly disposable CI guest,
+`python3 ../myscoutee-ci/scripts/project.py infra_destroy` removes its owned
+disks, guest data, backups, network and local access files. It is never invoked
+by normal startup. Keep shared GitLab running on loopback during teardown.
 
 ## Manual order
 
@@ -113,8 +135,9 @@ variables with `python3 scripts/configure.py --apply`. The overlay adds one
 specific bridge listener while retaining loopback. Never use a public interface
 for this HTTP lab. For separate backend/template bridges, use a reachable
 operator-managed KAS endpoint per cluster and declare both addresses; production
-access needs a trusted TLS endpoint. The overlay must be disabled before removing
-its bridge. KAS itself is already bundled and enabled in the local GitLab.
+access needs a trusted TLS endpoint. Use the base Compose file before removing its bridge. If the requested
+bridge is absent, `bash scripts/lab.sh up` starts GitLab on loopback. Run it
+again after provisioning to enable the bridge listener. KAS itself is already bundled and enabled in the local GitLab.
 
 The environment dashboard's namespace must match its runtime manifest. Defaults
 are versioned per application in `config/ci`; change those together if using a
