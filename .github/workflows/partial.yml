@@ -51,11 +51,18 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - name: Check that the release tag names this checkout
+      - name: Verify release contents and check out the tagged source
         run: |
           set -euo pipefail
           [[ "$MYSCOUTEE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          test "$(git ls-remote origin "refs/tags/v$MYSCOUTEE_VERSION" | cut -f1)" = "$GITHUB_SHA"
+          tag="refs/tags/v$MYSCOUTEE_VERSION"
+          git fetch --no-tags --no-recurse-submodules --depth=1 origin "$tag"
+          revision="$(git rev-parse FETCH_HEAD^{commit})"
+          # A caller may update only its pinned publisher after cutting a tag.
+          # Build the exact tagged checkout and reject every application change.
+          git diff --exit-code --quiet "$revision" "$GITHUB_SHA" -- . ':!.github/workflows/partial.yml'
+          git checkout --detach "$revision"
+          test "$(git ls-remote origin "$tag" | cut -f1)" = "$revision"
           front=$(git config -f .gitmodules submodule.frontend.path)
           test "$(jq -r .version "$front/package.json")" = "$MYSCOUTEE_VERSION"
           echo "FRONTEND=$front" >> "$GITHUB_ENV"
@@ -93,19 +100,19 @@ jobs:
           test ! -e server/.env.secrets && touch server/.env.secrets
           MYSCOUTEE_PACKAGING_PROJECT_ROOT="$PWD" python3 "$PACKAGING/release/build/render-nginx-routes.py"
           docker compose -f server/docker-compose-prod.yml build server nginx
+      - uses: fssrepository/myscoutee-ci/.github/actions/ghcr@0f6ecd6dcd11a786691ba5305d6ef76d8d0c68b1
       - name: Publish with the package publisher and pull back both images
         env:
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
         run: |
           set -euo pipefail
-          test "$(git ls-remote origin "refs/tags/v$MYSCOUTEE_VERSION" | cut -f1)" = "$GITHUB_SHA"
+          test "$(git ls-remote origin "refs/tags/v$MYSCOUTEE_VERSION" | cut -f1)" = "$(git rev-parse HEAD)"
           # Restrict the publisher's inventory without changing the product or the client archive.
           scope="$RUNNER_TEMP/partial-policy/config/packaging"
           mkdir -p "$scope/release"
           cp config/packaging/release/settings.json "$scope/release/"
           jq -e '.images |= map(select(.service == "server" or .service == "nginx")) | select(.images | length == 2)' \
             config/packaging/release-project.json > "$scope/release-project.json"
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_REPOSITORY_OWNER" --password-stdin
           MYSCOUTEE_PACKAGING_PROJECT_ROOT="$RUNNER_TEMP/partial-policy" bash "$PACKAGING/release/build/publish-images.sh"
           jq -r '.images[].digest' "$MYSCOUTEE_DIST_DIR/published-images.json" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
