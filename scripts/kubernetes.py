@@ -68,7 +68,7 @@ def provision():
         agent=existing.get(name) or lab.api('POST',resource,{'name':name})
         token_file=directory/(name+'-token')
         if not token_file.exists():
-            token=lab.api('POST',resource+'/'+str(agent['id'])+'/tokens',{'name':'msc129-lab'})
+            token=lab.api('POST',resource+'/'+str(agent['id'])+'/tokens',{'name':name+'-lab'})
             token_file.write_text(token['token']); token_file.chmod(0o600)
         project='/projects/'+urllib.parse.quote(group['full_path']+'/'+spec['project'],safe='')
         upsert(lab,project,{'key':'LAB_KUBE_AGENT_TOKEN','variable_type':'file','environment':'kvm'},token_file.read_text())

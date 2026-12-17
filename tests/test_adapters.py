@@ -126,6 +126,20 @@ class CandidateTests(unittest.TestCase):
                     ('python3', '/owned/runtime/tools/host.py', 'start'),
                     ('python3', '/owned/runtime/tools/vm.py', 'start')])
 
+    def test_infrastructure_controls_reuse_the_ci_runtime_and_guest_owner(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                'CI_PROJECT_DIR':directory, 'CI_PROJECT_NAME':'myscoutee-template',
+                'LAB_MICROSERVICES_SOURCE':'/runtime'}, clear=True):
+            project = Project()
+            with patch.object(project, 'kvm_runtime', return_value=nullcontext()) as runtime, \
+                 patch.object(project, 'cmd') as command, patch('infra_assets.restore') as restore:
+                project.infra_verify()
+                project.infra_destroy()
+                restore.assert_called_once_with(project)
+                self.assertEqual([call.kwargs for call in runtime.call_args_list],
+                                 [{'infrastructure':True}]*2)
+                self.assertEqual([call.args[-1] for call in command.call_args_list], ['verify','destroy'])
+
     def test_kvm_retry_report_does_not_change_immutable_delivery_files(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
                 'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee-backend',
@@ -322,6 +336,54 @@ class CandidateTests(unittest.TestCase):
                 verify.assert_not_called(); command.assert_not_called()
 
     @unittest.skipUnless(shutil.which('git'), 'Native Git prepare integration')
+    def test_base_version_belongs_to_the_java_source_owner(self):
+        for name, folder in [('myscoutee-server','java'), ('myscoutee-template-server','java')]:
+            with self.subTest(project=name), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
+                    'CI_PROJECT_DIR':directory, 'CI_PROJECT_NAME':name,
+                    'LAB_UPSTREAM_PROJECT':'myscoutee-base', 'LAB_UPSTREAM_VERSION':'1.5.2'}, clear=True):
+                versions=Path(directory)/folder/'gradle/libs.versions.toml'
+                versions.parent.mkdir(parents=True)
+                versions.write_text('[versions]\nbase = "1.5.0"\n')
+                Project().consume_upstream()
+                self.assertEqual(versions.read_text(),'[versions]\nbase = "1.5.2"\n')
+
+    def test_application_consumes_the_exact_server_commit(self):
+        for project, server in [('myscoutee-backend','myscoutee-server'), ('myscoutee-template','myscoutee-template-server')]:
+            with self.subTest(project=project), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
+                    'CI_PROJECT_DIR':directory, 'CI_PROJECT_NAME':project,
+                    'LAB_SOURCE_BASE':'https://unused.invalid/group','LAB_UPSTREAM_PROJECT':server,
+                    'LAB_UPSTREAM_VERSION':'1.5.2','LAB_UPSTREAM_REVISION':'a'*40},clear=True):
+                candidate=Project()
+                with patch.object(candidate,'cmd') as command:
+                    candidate.consume_upstream()
+                    command.assert_called_with('git','checkout','--detach','a'*40,cwd=candidate.root/'server/app')
+                    os.environ['LAB_UPSTREAM_PROJECT']='myscoutee-base'
+                    with self.assertRaisesRegex(ValueError,'Unexpected upstream'):
+                        candidate.consume_upstream()
+
+    def test_prepared_patch_is_not_incremented_twice_before_tagging(self):
+        for name in ('myscoutee-template','myscoutee-frontend'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
+                    'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name,'CI_PIPELINE_ID':'152',
+                    'LAB_SOURCE_BASE':'https://unused.invalid/group'},clear=True):
+                root=Path(directory)
+                if name=='myscoutee-template':
+                    (root/'server').mkdir()
+                    (root/'server/.env.example').write_text('MYSCOUTEE_VERSION=1.5.2\n')
+                    (root/'VERSION').write_text('1.5.2\n')
+                else:
+                    (root/'package.json').write_text('{"version":"1.5.2"}')
+                def git(*args): subprocess.run(['git',*args],cwd=root,check=True,capture_output=True)
+                git('init','-q')
+                git('-c','user.name=Fixture','-c','user.email=fixture@localhost.invalid','commit','--allow-empty','-qm','baseline')
+                git('tag','v1.5.1')
+                candidate=Project()
+                candidate.prepare()
+                self.assertEqual(candidate.release['version'],'1.5.2')
+                git('tag','v1.5.2')
+                candidate.prepare()
+                self.assertEqual(candidate.release['version'],'1.5.3')
+
     def test_application_patch_initializes_own_versioned_environment(self):
         for name,filename in [('myscoutee-backend','.env'),('myscoutee-template','.env.example')]:
             with self.subTest(project=name), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{

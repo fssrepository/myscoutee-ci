@@ -1,0 +1,13 @@
+name: Use the GHCR publishing step's credentials
+description: Configure Docker to read ghcr.io credentials from the publishing step environment only.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        umask 077
+        config="$(mktemp -d "$RUNNER_TEMP/ghcr.XXXXXXXX")"
+        printf '%s\n' '{"credHelpers":{"ghcr.io":"myscoutee-ghcr"}}' > "$config/config.json"
+        printf 'DOCKER_CONFIG=%s\n' "$config" >> "$GITHUB_ENV"
+        printf '%s/bin\n' "$GITHUB_ACTION_PATH" >> "$GITHUB_PATH"

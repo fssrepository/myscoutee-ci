@@ -29,10 +29,10 @@ def deploy(project):
             value['image']=name+'-'+service+':'+project.release['version']
             build.append(service)
         value['restart']='no'
-    api=config['services']['profilemanagement']
+    api=config['services']['server']
     api['environment'].update(spec.get('apiEnvironment',{}))
     mounts=[('server/docker/scripts/ensure_operator_configuration_master_key.sh','/usr/local/bin/ensure-operator-configuration-key'),
-            ('server/docker/images/profilemanagement/e2e/entrypoint.sh','/usr/local/bin/myscoutee-e2e-entrypoint')]
+            ('server/docker/images/server/java/e2e/entrypoint.sh','/usr/local/bin/myscoutee-e2e-entrypoint')]
     for relative,target in mounts:
         source=project.root/relative
         if source.is_symlink() or not source.is_file():

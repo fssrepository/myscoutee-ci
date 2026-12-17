@@ -47,7 +47,7 @@ fast-forward source mirror refresh; this runs CI just like an ordinary Git push.
 | --- | --- |
 | `.env.example`, `compose.yaml` | Names, ports, pinned GitLab/runner images, storage layout |
 | Each repository `config/ci/` | Project type, dependencies, public variables and thin pipeline entry |
-| `ci/projects.json` | 22 repositories, types, release dependencies, GitHub destinations |
+| `ci/projects.json` | 24 repositories, types, release dependencies, GitHub destinations |
 | `examples/variables.json` | Public defaults, exact fixture/source pins, secret input declarations |
 | `ci/project.gitlab-ci.yml` | Shared pipeline and manual gates |
 | `scripts/project.py` | Adapters calling existing product build/packaging owners |

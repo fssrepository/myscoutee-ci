@@ -81,7 +81,7 @@ VMware feature testing uses a project/environment-scoped `LAB_SIGNING_KEY`
 from `VMWARE_SIGNING_KEY_FILE`. The lab can reuse an existing local QA signing
 identity without assigning it as the group-wide production signing key. Its
 transport, verification key and key fingerprint remain local file inputs.
-The public partial-update defaults select `nginx,profilemanagement`; no target
+The public partial-update defaults select `nginx,server`; no target
 is contacted or changed by applying these variables.
 
 ## Project-owned declarations and local monolith
@@ -167,12 +167,13 @@ upstream download. The import helper accepts an existing DEB directory; missing
 selected DEBs are downloaded once and uploaded. Existing registry files win.
 The installer never downgrades a newer package already installed in the guest.
 
-The Terraform module has an independent version in the microservices
-`config/ci/project.json` descriptor (`terraform_module.version: 1.5.0`), mirrored
-in the shared catalog. It must not inherit an application's planned release
-version. Both applications consume this reusable module with their own runtime
-parameters and separate Terraform states. The current module stages guest-agent
-packages and k3s inputs without upstream guest downloads.
+Starting with MyScoutee 1.5.2, the application and its Terraform configuration
+use the same release version. Both products resolve `myscoutee-kvm/libvirt`
+using the candidate version. Build the matching microservices candidate before
+starting the two application labs. CI compares the registry archive with the
+Git sources and rejects different bytes. Older releases retain their immutable
+`labkvm/libvirt` packages. Each product keeps its own runtime settings and state.
+The Terraform CLI and libvirt provider remain pinned independently.
 
 The small Terraform source module is published automatically by the
 `myscoutee-microservices` **build** job on the protected default branch, using
