@@ -304,6 +304,23 @@ class CandidateTests(unittest.TestCase):
                     (candidate.dist/(name+suffix)).touch()
                 self.assertEqual([p.name for p in candidate.github_release_assets()],expected)
 
+    def test_only_the_selected_server_package_is_a_release_asset(self):
+        for name in ('myscoutee-backend','myscoutee-template'):
+            with self.subTest(project=name), tempfile.TemporaryDirectory() as directory, patch.dict(
+                    os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name},clear=True):
+                candidate=Project(); candidate.release={'version':'1.6.0'}
+                policy=candidate.root/'config/packaging/release-project.json'
+                policy.parent.mkdir(parents=True)
+                package='myscoutee' if name=='myscoutee-backend' else name
+                policy.write_text(json.dumps({'packageName':package}))
+                with patch.object(candidate,'server_suffix',return_value='-go'):
+                    for suffix in ('','-java','-rust'):
+                        (candidate.dist/f'{package}_1.6.0{suffix}_amd64.deb').touch()
+                    self.assertEqual(candidate.github_release_assets(),[])
+                    selected=candidate.dist/f'{package}_1.6.0-go_amd64.deb'
+                    selected.touch()
+                    self.assertEqual(candidate.github_release_assets(),[selected])
+
     def test_application_records_separately_released_images_without_rebuilding(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
             'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-backend'},clear=True):
@@ -346,6 +363,9 @@ class CandidateTests(unittest.TestCase):
                 versions.write_text('[versions]\nbase = "1.5.0"\n')
                 Project().consume_upstream()
                 self.assertEqual(versions.read_text(),'[versions]\nbase = "1.5.2"\n')
+                os.environ['LAB_UPSTREAM_VERSION']='1.6.0'
+                Project().consume_upstream()
+                self.assertEqual(versions.read_text(),'[versions]\nbase = "1.6.0-java"\n')
 
     def test_application_consumes_the_exact_server_commit(self):
         for project, server in [('myscoutee-backend','myscoutee-server'), ('myscoutee-template','myscoutee-template-server')]:
@@ -485,6 +505,26 @@ class CandidateTests(unittest.TestCase):
                 candidate.deploy()
             self.assertEqual(command.call_args_list[0].args[-1],'old')
             self.assertEqual(json.loads((candidate.dist/'partial-images.json').read_text())['images'][0]['service'],'registry')
+
+    def test_kvm_server_language_keeps_other_locks_intact(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
+                'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-template',
+                'LAB_KVM_STATE_ROOT':directory+'/.local/state'},clear=True):
+            candidate=Project()
+            runtime=candidate.root/'config/microservices/deploy/runtime.json'
+            runtime.parent.mkdir(parents=True)
+            runtime.write_text('original')
+            (candidate.state/'kvm-runtime.json').write_text('private')
+            (candidate.dist/'kvm-images.lock.json').write_text('candidate')
+            for language in ('java','go','rust'):
+                filename='images.lock.json' if language=='java' else f'images.{language}.lock.json'
+                lock=runtime.with_name(filename)
+                lock.write_text(language)
+                with patch.dict(os.environ,SERVER_LANGUAGE=language), candidate.kvm_runtime():
+                    self.assertEqual(lock.read_text(),'candidate')
+                self.assertEqual(lock.read_text(),language)
+            with patch.dict(os.environ,SERVER_LANGUAGE='../invalid'), self.assertRaises(ValueError):
+                candidate.kvm_lock()
 
     def test_kvm_private_configuration_is_restored_after_failure(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-template','LAB_KVM_STATE_ROOT':directory+'/.local/state'},clear=True):

@@ -34,6 +34,11 @@ def run(*args, cwd=None, capture=False, **kwargs):
     return result.stdout.strip() if capture else ''
 
 
+def base_maven_version(version):
+    if not VERSION.fullmatch(version): raise ValueError('Invalid Base version')
+    return version + ('-java' if tuple(map(int,version.split('.'))) >= (1,6,0) else '')
+
+
 def digest(path):
     checksum=hashlib.sha256()
     with Path(path).open('rb') as stream:
@@ -163,7 +168,7 @@ class Project:
         if (self.root/'VERSION').exists(): (self.root/'VERSION').write_text(self.release['version']+'\n')
         if self.kind == 'java-base':
             path=self.root/'server/java/gradle.properties'
-            path.write_text(re.sub(r'^version=.*$', 'version='+self.release['version'],path.read_text(),flags=re.M))
+            path.write_text(re.sub(r'^version=.*$', 'version='+base_maven_version(self.release['version']),path.read_text(),flags=re.M))
         if self.kind=='application':
             path=self.root/'server/.env'
             # The template owns a versioned example; its runtime .env is ignored.
@@ -238,7 +243,7 @@ class Project:
             if not changed: raise ValueError('Upstream npm package is not declared by consumer')
         elif event_type=='java-base':
             path=self.root/'java/gradle/libs.versions.toml'
-            text,count=re.subn(r'^base\s*=\s*"[^"]+"',f'base = "{version}"',path.read_text(),flags=re.M)
+            text,count=re.subn(r'^base\s*=\s*"[^"]+"',f'base = "{base_maven_version(version)}"',path.read_text(),flags=re.M)
             if count!=1: raise ValueError('Expected exactly one base version owner')
             path.write_text(text)
         elif event_type=='frontend' or upstream==self.spec.get('server'):
@@ -340,12 +345,19 @@ class Project:
             self.capture_application_images()
         else: print('No separate compilation for this project type.')
 
+    def kvm_lock(self):
+        language=os.environ.get('SERVER_LANGUAGE','java')
+        if language not in ('java','go','rust'):
+            raise ValueError('SERVER_LANGUAGE must be java, go or rust')
+        filename='images.lock.json' if language=='java' else f'images.{language}.lock.json'
+        return self.root/'config/microservices/deploy'/filename
+
     @contextmanager
     def kvm_runtime(self, build=False, infrastructure=False):
         # The shared owner reads this exact filename. Temporarily materialize
         # private FILE-variable settings, then restore the tracked source.
         runtime=self.root/'config/microservices/deploy/runtime.json'
-        lock=runtime.with_name('images.lock.json')
+        lock=self.kvm_lock()
         saved={p:p.read_bytes() if p.exists() else None for p in (runtime,lock)}
         private=self.state/'kvm-runtime.json'
         backend_keys=('XDG_STATE_HOME','MYSCOUTEE_TERRAFORM_BACKEND','TF_HTTP_ADDRESS','TF_HTTP_LOCK_ADDRESS',
@@ -404,7 +416,7 @@ class Project:
             for action in ('assembly-images','frontend-package','minio-image','support-images','release-simulator-image'):
                 self.cmd('bash',support/'tools/lab.sh',action)
             self.cmd('python3',support/'tools/workloads.py','lock-images')
-            source_lock=self.root/'config/microservices/deploy/images.lock.json'
+            source_lock=self.kvm_lock()
             delivery_lock=self.dist/'kvm-images.lock.json'
             if delivery_lock.exists():
                 def identity(path):
@@ -509,11 +521,24 @@ class Project:
                for p in sorted(self.dist.iterdir()) if p.is_file()]
         (self.state/'artifact-manifest.json').write_text(json.dumps({'release':self.release,'files':files},indent=2)+'\n')
 
+    def server_suffix(self):
+        version=self.release['version']
+        if tuple(map(int,version.split('.'))) < (1,6,0): return ''
+        return self.cmd('bash','-euc', """
+            source "$1/release-config.sh"
+            source "$1/release-project.sh"
+            RELEASE_PROJECT_LANGUAGE="$(release_backend_language server)"
+            release_project_suffix "$2"
+        """, '_',self.packaging/'release/lib',version,capture=True)
+
+    def deb_name(self, name):
+        return f'{name}_{self.release["version"]}{self.server_suffix()}_amd64.deb'
+
     def deb(self):
         if self.kind!='application': raise ValueError('DEB adapter requires an application')
         self.verify_artifacts()
         policy=json.loads((self.root/'config/packaging/release-project.json').read_text())
-        deb=self.dist/f'{policy["packageName"]}_{self.release["version"]}_amd64.deb'
+        deb=self.dist/self.deb_name(policy['packageName'])
         if not deb.exists():
             self.cmd('npm','--prefix','config/packaging','run','release','--','package-production',
                      env=dict(os.environ,BUILD_ARTIFACTS='false'))
@@ -522,7 +547,7 @@ class Project:
     def sign_deb(self):
         name=json.loads((self.root/'config/packaging/release-project.json').read_text())['packageName']
         version=self.release['version']
-        if not (self.dist/f'{name}_{version}_amd64.deb').is_file():
+        if not any(self.dist.glob('*.deb')) or not (deb:=self.dist/self.deb_name(name)).is_file():
             raise ValueError('Run the manual package:deb job before publishing or deploying a full DEB')
         manifest=self.dist/f'{name}-release_{version}.json'
         if manifest.exists(): return
@@ -530,7 +555,7 @@ class Project:
         # GitHub updater catalog has its own owner; do not emit dead URLs for
         # artifacts published only to this local GitLab.
         self.cmd('bash',self.packaging/'release/signing/sign-release-artifacts.sh','--project-root',self.root,
-            '--deb',self.dist/f'{name}_{version}_amd64.deb','--client-tools',self.dist/f'{name}-client-tools_{version}.tar.gz',
+            '--deb',deb,'--client-tools',self.dist/f'{name}-client-tools_{version}.tar.gz',
             '--private-key',required('LAB_SIGNING_KEY'),'--channel','lab','--output-dir',self.dist)
         self.record_artifacts()
 
@@ -548,7 +573,8 @@ class Project:
             'config','--no-env-resolution','--format','json',cwd=self.root/'server',capture=True))
         images=[]
         for item in policy['images']:
-            ref=item['repository']+':'+self.release['version']+'-'+item['tagSuffix']
+            suffix=self.server_suffix() if item['service']=='server' else ''
+            ref=item['repository']+':'+self.release['version']+suffix+'-'+item['tagSuffix']
             service=compose['services'].get(item['service'])
             if service is None and item.get('container'):
                 matches=[value for value in compose['services'].values()
@@ -588,7 +614,8 @@ class Project:
         version=self.release['version']
         if self.kind=='application':
             name=json.loads((self.root/'config/packaging/release-project.json').read_text())['packageName']
-            deb=f'{name}_{version}_amd64.deb'
+            if not any(self.dist.glob('*.deb')): return []
+            deb=self.deb_name(name)
             if not (self.dist/deb).is_file(): return []
             names=[deb,deb+'.sha256',f'{name}-release_{version}.json',
                    'release-public.pem','myscoutee-update.json']
@@ -649,7 +676,13 @@ class Project:
             if kvm.exists():
                 images=json.loads(kvm.read_text())
                 for image in images:
-                    target=required('LAB_IMAGE_NAMESPACE').rstrip('/')+'/'+self.name+'-kvm/'+image['service']+':'+self.release['version']
+                    tag=self.release['version']
+                    if image.get('inputFingerprint') and tuple(map(int,tag.split('.'))) >= (1,6,0):
+                        source_tag=image['reference'].rsplit(':',1)[-1]
+                        if source_tag not in {tag+'-'+lang for lang in ('java','go','rust')}:
+                            raise ValueError('KVM assembly tag differs from the release candidate')
+                        tag=source_tag
+                    target=required('LAB_IMAGE_NAMESPACE').rstrip('/')+'/'+self.name+'-kvm/'+image['service']+':'+tag
                     self.cmd('docker','tag',image['imageId'],target)
                     self.cmd('docker','push',target); self.cmd('docker','pull',target)
                     if self.cmd('docker','image','inspect','--format','{{.Id}}',target,capture=True)!=image['imageId']:
@@ -780,7 +813,9 @@ class Project:
         auth=base64.b64encode((username+':'+required('GH_TOKEN')).encode()).decode()
         base='https://maven.pkg.github.com/'+repository
         with zipfile.ZipFile(archive) as source:
-            entries=[n for n in source.namelist() if '/'+self.release['version']+'/' in n and not n.endswith('/')]
+            version=self.release['version']
+            if self.kind=='java-base': version=base_maven_version(version)
+            entries=[n for n in source.namelist() if '/'+version+'/' in n and not n.endswith('/')]
             if not entries: raise ValueError('Maven release archive contains no versioned artifacts')
             for name in entries:
                 if '..' in Path(name).parts or name.startswith('/'): raise ValueError('Invalid Maven artifact path')
