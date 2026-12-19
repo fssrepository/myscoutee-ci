@@ -320,6 +320,12 @@ class CandidateTests(unittest.TestCase):
                     selected=candidate.dist/f'{package}_1.6.0-go_amd64.deb'
                     selected.touch()
                     self.assertEqual(candidate.github_release_assets(),[selected])
+                    for suffix in ('','-java','-go','-rust'):
+                        (candidate.dist/f'{package}-release_1.6.0{suffix}.json').touch()
+                        (candidate.dist/f'myscoutee-update{suffix}.json').touch()
+                    self.assertEqual(candidate.github_release_assets(), [
+                        selected, candidate.dist/f'{package}-release_1.6.0-go.json',
+                        candidate.dist/'myscoutee-update-go.json'])
 
     def test_application_records_separately_released_images_without_rebuilding(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{

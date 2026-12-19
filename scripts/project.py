@@ -531,14 +531,14 @@ class Project:
             release_project_suffix "$2"
         """, '_',self.packaging/'release/lib',version,capture=True)
 
-    def deb_name(self, name):
-        return f'{name}_{self.release["version"]}{self.server_suffix()}_amd64.deb'
+    def deb_name(self, name, suffix):
+        return f'{name}_{self.release["version"]}{suffix}_amd64.deb'
 
     def deb(self):
         if self.kind!='application': raise ValueError('DEB adapter requires an application')
         self.verify_artifacts()
         policy=json.loads((self.root/'config/packaging/release-project.json').read_text())
-        deb=self.dist/self.deb_name(policy['packageName'])
+        deb=self.dist/self.deb_name(policy['packageName'], self.server_suffix())
         if not deb.exists():
             self.cmd('npm','--prefix','config/packaging','run','release','--','package-production',
                      env=dict(os.environ,BUILD_ARTIFACTS='false'))
@@ -547,9 +547,11 @@ class Project:
     def sign_deb(self):
         name=json.loads((self.root/'config/packaging/release-project.json').read_text())['packageName']
         version=self.release['version']
-        if not any(self.dist.glob('*.deb')) or not (deb:=self.dist/self.deb_name(name)).is_file():
+        suffix=self.server_suffix() if any(self.dist.glob('*.deb')) else ''
+        deb=self.dist/self.deb_name(name,suffix)
+        if not deb.is_file():
             raise ValueError('Run the manual package:deb job before publishing or deploying a full DEB')
-        manifest=self.dist/f'{name}-release_{version}.json'
+        manifest=self.dist/f'{name}-release_{version}{suffix}.json'
         if manifest.exists(): return
         # Direct installation uses the native signed package manifest. The
         # GitHub updater catalog has its own owner; do not emit dead URLs for
@@ -615,10 +617,11 @@ class Project:
         if self.kind=='application':
             name=json.loads((self.root/'config/packaging/release-project.json').read_text())['packageName']
             if not any(self.dist.glob('*.deb')): return []
-            deb=self.deb_name(name)
+            suffix=self.server_suffix()
+            deb=self.deb_name(name,suffix)
             if not (self.dist/deb).is_file(): return []
-            names=[deb,deb+'.sha256',f'{name}-release_{version}.json',
-                   'release-public.pem','myscoutee-update.json']
+            names=[deb,deb+'.sha256',f'{name}-release_{version}{suffix}.json',
+                   'release-public.pem',f'myscoutee-update{suffix}.json']
         elif self.kind=='python-deb':
             names=[p.name for p in sorted(self.dist.glob(f'*_{version}_*.deb'))]
         elif self.kind=='java-client':

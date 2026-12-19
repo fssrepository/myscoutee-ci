@@ -103,7 +103,7 @@ else
     exit 1
   fi
   if [[ "$delivery" == deb ]]; then
-    printf 'RELEASE_MANIFEST_PATH=%q\n' "$dist/$package-release_$version.json" >> "$config"
+    printf 'RELEASE_MANIFEST_PATH=%q\n' "$dist/$package-release_$version$variant.json" >> "$config"
     CONFIG_FILE="$config" npm --prefix config/packaging run client -- install "$dist/${package}_${version}${variant}_amd64.deb"
   else
     remote="/tmp/$package-partial-$version-${CI_PIPELINE_ID:?}"
