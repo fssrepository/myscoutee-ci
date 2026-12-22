@@ -50,6 +50,11 @@ jobs:
         name: Resolve only the pinned frontend
         run: |
           set -euo pipefail
+          if jq -e '.type == "application" and .frontend != null' config/ci/project.json >/dev/null; then
+            echo "External frontend releases are published by the configured owner."
+            echo "DELEGATED=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
           if [[ -d angular ]]; then app=.; else app=frontend; fi
           [[ "$FRONTEND_FRAMEWORK" == angular || "$FRONTEND_FRAMEWORK" == react ]]
           test -f "$app/$FRONTEND_FRAMEWORK/package.json" || { echo "Missing $app/$FRONTEND_FRAMEWORK/package.json" >&2; exit 1; }
@@ -58,12 +63,14 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "MYSCOUTEE_VERSION=$version" >> "$GITHUB_ENV"
       - &node
+        if: env.DELEGATED != 'true'
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version-file: ${{ env.APP }}/angular/.nvmrc
           registry-url: https://npm.pkg.github.com
           scope: '@fssrepository'
       - id: plan
+        if: env.DELEGATED != 'true'
         env:
           NODE_AUTH_TOKEN: ${{ github.token }}
         run: |
@@ -84,6 +91,7 @@ jobs:
           fi
           python3 .lab/library/scripts/frontend.py build "${flags[@]}"
       - uses: actions/upload-artifact@v4
+        if: env.DELEGATED != 'true'
         with:
           name: web-input
           path: build/frontend/
@@ -92,6 +100,7 @@ jobs:
 
   package:
     needs: build
+    if: needs.build.outputs.targets != ''
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false

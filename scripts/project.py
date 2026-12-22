@@ -18,6 +18,7 @@ import urllib.request
 
 from catalog import read_catalog, consumers
 from frontend import framework
+from release_inputs import stage_inputs, external_owners
 from version import plan, VERSION, release_kind
 import terraform_module
 
@@ -87,11 +88,7 @@ class Project:
         self.kind = self.spec['type']
         self.base_matrix = self.kind == 'java-base' and (self.root/'config/packaging/packages.py').is_file()
         if self.kind=='application':
-            self.frontend_dir='frontend'
-            if self.spec.get('frontend'):
-                checkout=Path(self.projects[self.spec['frontend']]['workspace_path'])
-                self.frontend_dir=checkout.relative_to(self.name).as_posix()
-            self.frontend_dir += '/' + framework()
+            self.frontend_dir='frontend/' + framework()
             os.environ['MYSCOUTEE_FRONTEND_DIR']=str(self.root/self.frontend_dir)
         elif self.kind=='frontend':
             self.frontend_dir=framework()
@@ -181,6 +178,16 @@ class Project:
         self.release.update(project=self.name, type=self.kind,
                             source=self.cmd('git','rev-parse','HEAD',capture=True),
                             pipeline=required('CI_PIPELINE_ID'))
+        if self.kind=='application' and os.environ.get('LAB_UPSTREAM_PROJECT') and os.environ['LAB_UPSTREAM_PROJECT'] in (
+                self.spec.get('frontend',''),self.spec.get('server','')):
+            version=required('LAB_UPSTREAM_VERSION')
+            for increment in ('patch','minor','major'):
+                proposed=plan(baseline,tags,'release: '+increment)
+                if proposed['version']==version:
+                    self.release.update(proposed)
+                    break
+            else:
+                raise ValueError('Owner version is not a valid next product release')
         if self.kind != 'application': self.release['delivery'] = self.kind
         self.plan_file.write_text(json.dumps(self.release,indent=2)+'\n')
         # Versions change only in the isolated pipeline tree. Release tags will
@@ -276,7 +283,7 @@ class Project:
                         self.npm(directory,'install','--package-lock-only','--ignore-scripts','--no-audit','--no-fund')
             if not changed: raise ValueError('Upstream npm package is not declared by consumer')
         elif event_type=='java-base':
-            if self.kind in ('application','frontend') and tuple(map(int,version.split('.'))) >= (1,6,0):
+            if self.kind in ('application','frontend') and not self.spec.get('frontend') and tuple(map(int,version.split('.'))) >= (1,6,0):
                 directory=self.frontend_dir
                 manifest=self.root/directory/'package.json'
                 if manifest.is_file():
@@ -289,19 +296,25 @@ class Project:
                         data[section][package]=version+'-'+target
                         manifest.write_text(json.dumps(data,indent=2)+'\n')
                         self.npm(workspace,'install','--package-lock-only','--ignore-scripts','--no-audit','--no-fund')
-            if self.kind=='frontend': return
+            if self.kind=='frontend' or self.spec.get('server'): return
             server=self.root/'server/app' if self.kind=='application' else self.root
             path=server/'java/gradle/libs.versions.toml'
             text,count=re.subn(r'^base\s*=\s*"[^"]+"',f'base = "{base_maven_version(version)}"',path.read_text(),flags=re.M)
             if count!=1: raise ValueError('Expected exactly one base version owner')
             path.write_text(text)
+            module=server/'go/go.mod'
+            if module.exists() and tuple(map(int,version.split('.'))) >= (1,6,0):
+                self.cmd('go','mod','edit','-require=github.com/fssrepository/myscoutee-base/server/go@v'+version+'-go',cwd=module.parent)
         elif event_type=='frontend' or upstream==self.spec.get('server'):
-            checkout=Path(self.projects[upstream]['workspace_path']).relative_to(self.name)
+            checkout=Path('frontend' if upstream==self.spec.get('frontend') else 'server/app')
             revision=required('LAB_UPSTREAM_REVISION')
             if not re.fullmatch(r'[a-f0-9]{40}',revision): raise ValueError('Invalid submodule commit')
+            # Without a gitlink the downloaded owner release is the only input.
+            if not (self.root/checkout/'.git').exists(): return
             url=required('LAB_SOURCE_BASE').rstrip('/')+'/'+upstream+'.git'
             self.cmd('git','fetch',url,revision,cwd=self.root/checkout)
             self.cmd('git','checkout','--detach',revision,cwd=self.root/checkout)
+            self.cmd('git','add','--',checkout)
         elif event_type in ('go-image','nginx-image'):
             image=required('LAB_UPSTREAM_IMAGE')
             if not re.fullmatch(r'[a-z0-9./:_-]+@sha256:[a-f0-9]{64}',image): raise ValueError('Dependency image must be digest-pinned')
@@ -354,7 +367,8 @@ class Project:
             support=Path(required('LAB_MICROSERVICES_SOURCE')).resolve()
             self.cmd('bash',support/'tools/run-backend-junit.sh','standard')
             self.cmd(str(support/'gradlew'),'--no-daemon',':bootstrap-tests:test')
-            self.npm(self.frontend_dir,'test','--','--watch=false')
+            if (self.root/self.frontend_dir/'package.json').exists():
+                self.npm(self.frontend_dir,'test','--','--watch=false')
             self.packaging_command('seed-parity')
         elif self.kind=='nginx-image':
             image=required('LAB_IMAGE_NAMESPACE').rstrip('/')+'/'+self.name+':'+self.release['version']
@@ -394,11 +408,27 @@ class Project:
             image_id=self.cmd('docker','image','inspect','--format','{{.Id}}',image,capture=True)
             (self.state/'images.json').write_text(json.dumps([{'reference':image,'imageId':image_id}],indent=2)+'\n')
         elif self.kind=='application':
-            self.cmd('bash','-ec','source "$1"; language="$(release_backend_language "$2")"; '
-                     'release_server_build_context "$2" "$3" "$language"',
-                     '_',self.packaging/'release/lib/release-config.sh',self.root/'server',
-                     'https://github.com/fssrepository/myscoutee-base.git')
-            self.packaging_command('release','--','build-production')
+            config=self.packaging/'release/lib/release-config.sh'
+            language=self.cmd('bash','-ec','source "$1"; release_backend_language "$2"',
+                              '_',config,self.root/'server',capture=True)
+            selected={}
+            spec=dict(self.spec, project=self.name)
+            owners=list(external_owners(spec,language))
+            if owners:
+                from github_cli import ensure
+                ensure()
+                owner=required('LAB_GITHUB_REPOSITORY').split('/')[0]
+                selected=stage_inputs(spec,owner,version,Path(self.frontend_dir),language,candidate=True)
+            receipt=self.state/'owner-inputs.json'
+            receipt.write_text(json.dumps({'version':version,'language':language,'selected':selected}))
+            if 'server' not in selected:
+                self.cmd('bash','-ec','source "$1"; release_server_build_context "$2" "$3" "$4"',
+                    '_',config,self.root/'server','https://github.com/fssrepository/myscoutee-base.git',language)
+                if language=='go':
+                    self.cmd('bash',Path(__file__).with_name('go-server.sh'),'server/app/go','../myscoutee-base/server/go')
+            self.cmd('npm','--prefix','config/packaging','run','release','--','build-production',
+                env=dict(os.environ,BUILD_FRONTEND='false' if 'frontend' in selected else 'true',
+                         BUILD_BACKEND='false' if language=='go' else 'true'))
             self.capture_application_images()
         else: print('No separate compilation for this project type.')
 
@@ -673,6 +703,15 @@ class Project:
                     actual=self.cmd('docker','image','inspect','--format','{{.Id}}',image['reference'],capture=True)
                     if actual!=image['imageId']: raise ValueError('Image changed after build; refusing publication/deploy')
 
+    def owner_workflow(self):
+        if self.kind=='source':
+            workflow='server.yml'
+        elif self.kind=='frontend' or (self.kind=='application' and not self.spec.get('frontend')):
+            workflow='frontend.yml'
+        else:
+            return None
+        return workflow if (self.root/'.github/workflows'/workflow).is_file() else None
+
     def github_release_assets(self):
         """Only standalone downloads need a GitHub Release in addition to the tag."""
         version=self.release['version']
@@ -734,6 +773,11 @@ class Project:
         required('GH_TOKEN')
         from github_cli import ensure
         ensure()
+        if self.kind=='application' and tuple(map(int,self.release['version'].split('.'))) >= (1,6,0):
+            inputs=json.loads((self.state/'owner-inputs.json').read_text())
+            owners=external_owners(dict(self.spec,project=self.name),inputs['language'])
+            if inputs['version']!=self.release['version'] or any(role not in inputs['selected'] for role,_,_ in owners):
+                raise ValueError('Build again with published owner releases before publishing this preview')
         # Confirm destination and immutable tag absence before any publication.
         self.cmd('gh','repo','view',repository,'--json','nameWithOwner',capture=True)
         tag='v'+self.release['version']
@@ -803,8 +847,8 @@ class Project:
         self.push_github_tag(repository,tag)
         # Owner workflows publish web/APK and Go assets. Do not notify consumers
         # while the release tag exists but its packages are still being built.
-        if self.name in ('myscoutee-frontend', 'myscoutee-server', 'myscoutee-template') and (
-                self.root/'.github/workflows'/('server.yml' if self.name=='myscoutee-server' else 'frontend.yml')).is_file():
+        workflow=self.owner_workflow()
+        if workflow:
             self.cmd('bash',Path(__file__).with_name('owner-release.sh'),repository,self.release['version'],revision)
         links=[]
         for path in sorted(self.dist.rglob('*')):
@@ -818,7 +862,9 @@ class Project:
         api('POST',f'/projects/{project_id}/releases',{'tag_name':tag,'name':self.spec.get('release_name',self.name)+' '+self.release['version'],
             'description':description, 'assets':{'links':links}})
         assets=self.github_release_assets()
-        if assets:
+        if assets and workflow:
+            self.cmd('gh','release','upload',tag,*assets,'--repo',repository)
+        elif assets:
             self.cmd('gh','release','create',tag,*assets,'--repo',repository,
                 '--verify-tag','--title',self.spec.get('release_name',self.name)+' '+self.release['version'],'--notes',description)
         (self.state/'published.json').write_text(json.dumps({'revision':revision,'tag':tag,'version':self.release['version']},indent=2)+'\n')

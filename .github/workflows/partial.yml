@@ -24,6 +24,7 @@ jobs:
       group: partial-${{ github.repository }}
       cancel-in-progress: false
     env:
+      FRONTEND_FRAMEWORK: ${{ vars.FRONTEND_FRAMEWORK || 'angular' }}
       MYSCOUTEE_VERSION: ${{ inputs.version }}
       PACKAGING: config/packaging/node_modules/@fssrepository/myscoutee-packaging
     steps:
@@ -94,10 +95,13 @@ jobs:
           if [[ "$language" != go ]] || ! jq -e .server config/ci/project.json >/dev/null; then
             release_server_build_context "$PWD/server" "https://github.com/fssrepository/myscoutee-base.git" "$language"
           fi
+          [[ "$FRONTEND_FRAMEWORK" == angular || "$FRONTEND_FRAMEWORK" == react ]]
+          export MYSCOUTEE_FRONTEND_DIR="$PWD/frontend/${FRONTEND_FRAMEWORK:-angular}"
           front="$(release_frontend_directory "$PWD")"
-          test "$(jq -er .version "$front/package.json")" = "$MYSCOUTEE_VERSION"
+          echo "MYSCOUTEE_FRONTEND_DIR=$front" >> "$GITHUB_ENV"
           echo "FRONTEND=$front" >> "$GITHUB_ENV"
           if ! jq -e .frontend config/ci/project.json >/dev/null; then
+            test "$(jq -er .version "$front/package.json")" = "$MYSCOUTEE_VERSION"
             npm --prefix "$front" ci --no-audit --no-fund
           fi
       - name: Verify and stage published release inputs

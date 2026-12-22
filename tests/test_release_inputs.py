@@ -30,8 +30,41 @@ class ReleaseInputs(unittest.TestCase):
     def test_embedded_product_uses_own_web_and_builds_local_server(self):
         self.assertEqual(self.plan(dict(project='product')), [('frontend', 'owner/product')])
 
+    def test_only_server_external(self):
+        self.assertEqual(self.plan(dict(project='product', server='new-api')),
+                         [('frontend', 'owner/product'), ('server', 'owner/new-api')])
+
+    def test_only_frontend_external(self):
+        self.assertEqual(self.plan(dict(project='product', frontend='new-web')), [('frontend','owner/new-web')])
+
+    def test_candidate_uses_the_same_owners_without_gitlinks(self):
+        for web in (True, False):
+            for api in (True, False):
+                spec = dict(project='product')
+                if web: spec['frontend']='new-web'
+                if api: spec['server']='new-api'
+                with patch.object(inputs,'stage') as stage, patch.object(inputs,'read',return_value=self.revision):
+                    selected=inputs.stage_inputs(spec,'owner',self.version,Path('frontend/angular'),'go',candidate=True)
+                self.assertEqual(set(selected), set(spec)-{'project'})
+                self.assertEqual(stage.call_count,len(selected))
+
+    def test_existing_broken_owner_cannot_be_substituted(self):
+        with patch.object(inputs,'read',return_value=self.revision), patch.object(inputs,'stage',side_effect=ValueError('broken')):
+            with self.assertRaisesRegex(ValueError, 'broken'):
+                inputs.stage_inputs(dict(project='app',server='owner'),'org',self.version,self.root,'go',candidate=True)
+
+    def test_no_local_source_and_no_release(self):
+        with patch.object(inputs,'read',return_value=''), self.assertRaisesRegex(ValueError, 'local preview'):
+            inputs.stage_inputs(dict(project='app',frontend='web'),'org',self.version,self.root,'go',candidate=True)
+
+    def test_owner_identity_is_checked_without_submodule(self):
+        with patch.object(inputs, 'read', return_value=self.revision), patch.dict(inputs.os.environ, {
+                'LAB_UPSTREAM_PROJECT':'api','LAB_UPSTREAM_VERSION':self.version,'LAB_UPSTREAM_REVISION':'b'*40}):
+            with self.assertRaisesRegex(ValueError, 'downstream trigger'):
+                inputs.stage_inputs(dict(project='product',server='api'),'org',self.version,self.root,'go',candidate=True)
+
     def test_moved_dependency_tag(self):
-        with patch.object(inputs, 'read', side_effect=[self.revision, '160000 commit ' + 'b'*40 + ' frontend']):
+        with patch.object(inputs, 'read', side_effect=[self.revision, '160000 ' + 'b'*40 + ' 0 frontend']):
             with self.assertRaisesRegex(ValueError, 'does not match'):
                 inputs.owner_revision('owner/web', self.version, 'frontend')
 

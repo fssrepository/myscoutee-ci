@@ -8,11 +8,13 @@ action="${4:-wait}"
 [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 [[ "$revision" =~ ^[0-9a-f]{40}$ && ( "$action" == push || "$action" == wait ) ]]
 tag="v$version"
-case "${repo##*/}" in
-  myscoutee-frontend|myscoutee-template) workflow=frontend.yml ;;
-  myscoutee-server) workflow=server.yml ;;
-  *) echo "Unknown release owner: $repo" >&2; exit 2 ;;
-esac
+spec="$(git show "$revision:config/ci/project.json")"
+test "$(jq -er .project <<<"$spec")" = "${repo##*/}"
+workflow="$(jq -er '
+  if .type == "frontend" or (.type == "application" and .frontend == null) then "frontend.yml"
+  elif .type == "source" then "server.yml"
+  else error("This project delegates its release inputs") end' <<<"$spec")"
+git cat-file -e "$revision:.github/workflows/$workflow"
 if [[ $action == push ]]; then
   git push "https://github.com/$repo.git" "$revision:refs/tags/$tag"
 fi

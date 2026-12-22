@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -19,8 +20,8 @@ def owner_revision(repository, version, path):
     if not re.fullmatch('[a-f0-9]{40}', revision):
         raise ValueError(f'Invalid release revision for {repository}')
     # A gitlink is an extra source assertion while a consumer still has one.
-    tree = read('git', 'ls-tree', 'HEAD', '--', path).split()
-    if tree and tree[0] == '160000' and tree[2] != revision:
+    tree = read('git', 'ls-files', '--stage', '--', path).split()
+    if tree and tree[0] == '160000' and tree[1] != revision:
         raise ValueError(f'{path} does not match {repository} v{version}')
     return revision
 
@@ -70,6 +71,41 @@ def stage(component, repository, version, destination, revision):
     print(f'Verified {repository} v{version} at {revision}')
 
 
+def external_owners(project, language):
+    for role, path in [('frontend', 'frontend'), ('server', 'server/app')]:
+        name = project.get(role)
+        if name is None or (role == 'server' and language != 'go'):
+            continue
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name) or name == project['project']:
+            raise ValueError(f'Invalid {role} release owner')
+        yield role, name, path
+
+
+def stage_inputs(project, owner, version, frontend, language, candidate=False):
+    """The embedded frontend is built locally before tagging and by the app tag for publication."""
+    selected = {}
+    if not project.get('frontend') and not candidate:
+        stage('frontend', owner + '/' + project['project'], version, frontend, read('git', 'rev-parse', 'HEAD'))
+    for role, name, path in external_owners(project, language):
+        repo = owner + '/' + name
+        # A GitLab preview may precede the owner tag. Never substitute source for
+        # a broken release or publish a preview as a verified distribution.
+        if candidate and not read('git', 'ls-remote', '--tags', 'https://github.com/' + repo + '.git',
+                                  'refs/tags/v' + version):
+            source = frontend / 'package.json' if role == 'frontend' else Path(path) / 'go/go.mod'
+            if not source.is_file():
+                raise ValueError(f'Missing {repo} v{version} and local preview source')
+            continue
+        revision = owner_revision(repo, version, path)
+        if candidate and name == os.environ.get('LAB_UPSTREAM_PROJECT') and (
+                version != os.environ.get('LAB_UPSTREAM_VERSION') or revision != os.environ.get('LAB_UPSTREAM_REVISION')):
+            raise ValueError('Owner release differs from downstream trigger')
+        destination = frontend if role == 'frontend' else Path(path) / 'go/build/libs'
+        stage(role, repo, version, destination, revision)
+        selected[role] = revision
+    return selected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('version')
@@ -83,14 +119,7 @@ def main():
     owner, product = args.repository.split('/')
     if project['project'] != product:
         parser.error('Project identity mismatch')
-    repo = owner + '/' + project.get('frontend', product)
-    revision = (owner_revision(repo, args.version, 'frontend') if project.get('frontend')
-                else read('git', 'rev-parse', 'HEAD'))
-    stage('frontend', repo, args.version, args.frontend, revision)
-    if args.language == 'go' and project.get('server'):
-        repo = owner + '/' + project['server']
-        revision = owner_revision(repo, args.version, 'server/app')
-        stage('server', repo, args.version, Path('server/app/go/build/libs'), revision)
+    stage_inputs(project, owner, args.version, args.frontend, args.language)
 
 
 if __name__ == '__main__':

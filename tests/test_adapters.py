@@ -410,9 +410,10 @@ class CandidateTests(unittest.TestCase):
                     'LAB_SOURCE_BASE':'https://unused.invalid/group','LAB_UPSTREAM_PROJECT':upstream,
                     'LAB_UPSTREAM_VERSION':'1.5.2','LAB_UPSTREAM_REVISION':'a'*40},clear=True):
                 candidate=Project()
+                (candidate.root/path/'.git').mkdir(parents=True)
                 with patch.object(candidate,'cmd') as command:
                     candidate.consume_upstream()
-                    command.assert_called_with('git','checkout','--detach','a'*40,cwd=candidate.root/path)
+                    command.assert_any_call('git','checkout','--detach','a'*40,cwd=candidate.root/path)
                     os.environ['LAB_UPSTREAM_PROJECT']=rejected
                     with self.assertRaisesRegex(ValueError,'Unexpected upstream'):
                         candidate.consume_upstream()

@@ -138,3 +138,19 @@ the owner tag must also match it. The Template packages its own frontend
 and compiles its embedded server using the same Go build script. Wait for
 its frontend release before running the image workflow. No external
 server or frontend tag is needed for the Template.
+
+Choose the source of each component independently in the application
+descriptor and the matching entry in `ci/projects.json`. Set `frontend` or
+`server` to an active repository name in the same organization and list it
+in `depends_on`. Omit a key to build that component inside the application.
+Standalone owners use the frontend or server workflow wrapper in their own
+repository. Existing submodules are optional additional revision checks.
+The Template removed both gitlinks in f4737b1. Its archived repositories
+are outside the release graph. Backend retained both paths in 938273276.
+
+GitLab builds a local preview if an owner tag is absent and source exists.
+It requires a fresh build with both configured releases before publication.
+A failed distribution or a mismatched tag stops the pipeline. The GitLab
+release job waits for the owner's GitHub workflow before enabling downstream
+projects. An embedded frontend's tag and the application assets share the
+same GitHub release.
