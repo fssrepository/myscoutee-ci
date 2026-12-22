@@ -11,6 +11,10 @@ validate:
   stage: validate
   tags: [lab-docker]
   image: python:3.13-slim-bookworm
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends git jq openssl
+    - python3 -m pip install --no-cache-dir --disable-pip-version-check PyYAML==6.0.2
   rules:
     - if: '$LAB_MAINTENANCE == "retention"'
       when: never
