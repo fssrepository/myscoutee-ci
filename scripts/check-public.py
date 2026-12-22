@@ -6,7 +6,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = ['.gitattributes', '.dockerignore', '.gitignore', '.env.example', '.gitlab-ci.yml', 'compose.yaml', 'README.md',
-          'LICENSE', 'scripts', 'tests', 'examples', 'guides', 'runner', 'ci', 'config/ci', '.gitlab/agents', 'compose.kvm.yaml']
+          'LICENSE', 'scripts', 'tests', 'examples', 'guides', 'runner', 'ci', 'config/ci', '.github/workflows', '.github/actions', '.gitlab/agents', 'compose.kvm.yaml']
 PATTERNS = [re.compile(r'-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----'),
             re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9]{30,}|glpat-[A-Za-z0-9_-]{20,}|glrt-[A-Za-z0-9_-]{20,})'),
             re.compile(r'/home/' + r'(?!USER(?:/|\b))[a-zA-Z0-9_-]+/')]
