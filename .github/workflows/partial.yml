@@ -102,7 +102,12 @@ jobs:
           echo "FRONTEND=$front" >> "$GITHUB_ENV"
           if ! jq -e .frontend config/ci/project.json >/dev/null; then
             test "$(jq -er .version "$front/package.json")" = "$MYSCOUTEE_VERSION"
-            npm --prefix "$front" ci --no-audit --no-fund
+          fi
+          # With source available the nginx checker also reads Base's static
+          # routes. Install the lock without compiling another web bundle.
+          if [[ -f "$front/package-lock.json" && -d server/app/java/src/main/java ]]; then
+            npm --prefix "$front" ci --ignore-scripts --no-audit --no-fund
+            echo "CHECK_ROUTES=true" >> "$GITHUB_ENV"
           fi
       - name: Verify and stage published release inputs
         env:
@@ -136,7 +141,13 @@ jobs:
           test -s "$FRONTEND/prod/app-version.json"
           cp "$FRONTEND/prod/app-version.json" "$MYSCOUTEE_DIST_DIR/"
           test ! -e server/.env.secrets && touch server/.env.secrets
-          MYSCOUTEE_PACKAGING_PROJECT_ROOT="$PWD" python3 "$PACKAGING/release/build/render-nginx-routes.py"
+          if [[ "${CHECK_ROUTES:-}" == true ]]; then
+            MYSCOUTEE_PACKAGING_PROJECT_ROOT="$PWD" python3 "$PACKAGING/release/build/render-nginx-routes.py" --check
+          else
+            # A distribution-only checkout serves the tagged application policy.
+            git ls-files --error-unmatch config/nginx/http/public-routes.map
+            grep -Fxq '"/" 1;' config/nginx/http/public-routes.map
+          fi
           docker compose -f server/docker-compose-prod.yml build server nginx
       - uses: fssrepository/myscoutee-ci/.github/actions/ghcr@0f6ecd6dcd11a786691ba5305d6ef76d8d0c68b1
       - name: Publish with the package publisher and pull back both images
@@ -151,7 +162,16 @@ jobs:
           cp config/packaging/release/settings.json "$scope/release/"
           jq -e '.images |= map(select(.service == "server" or .service == "nginx")) | select(.images | length == 2)' \
             config/packaging/release-project.json > "$scope/release-project.json"
-          MYSCOUTEE_PACKAGING_PROJECT_ROOT="$RUNNER_TEMP/partial-policy" bash "$PACKAGING/release/build/publish-images.sh"
+          # GHCR can report an unknown blob immediately after accepting layers.
+          # Retry the same local images only for that registry response.
+          for attempt in 1 2 3; do
+            if MYSCOUTEE_PACKAGING_PROJECT_ROOT="$RUNNER_TEMP/partial-policy" bash "$PACKAGING/release/build/publish-images.sh" \
+                2>&1 | tee "$RUNNER_TEMP/partial-publish.log"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] && grep -Fxq 'unknown blob' "$RUNNER_TEMP/partial-publish.log" || exit 1
+            sleep "$((attempt * 10))"
+          done
           jq -r '.images[].digest' "$MYSCOUTEE_DIST_DIR/published-images.json" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
