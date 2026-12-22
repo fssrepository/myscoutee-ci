@@ -9,7 +9,7 @@ workflow:
     - if: '$CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "pipeline" || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"'
     - when: never
 
-stages: [prepare, dependencies, build, test, package, release, downstream, 'prepare:deploy', deploy, verify]
+stages: [prepare, dependencies, packages, build, test, package, release, downstream, 'prepare:deploy', deploy, verify]
 
 default:
   tags: [lab-build]
@@ -52,6 +52,18 @@ dependencies:
   stage: dependencies
   interruptible: true
   script: ['python3 "$LAB_LIBRARY/scripts/project.py" dependencies']
+
+base:package:
+  stage: packages
+  interruptible: true
+  rules:
+    - if: '$CI_PROJECT_NAME == "myscoutee-base"'
+      exists: [config/packaging/packages.py]
+  parallel:
+    matrix:
+      - BASE_TARGET: [java, go, rust, python, nodejs, dotnet, php, angular, react, mobile]
+  script:
+    - python3 config/packaging/packages.py build "$BASE_TARGET"
 
 test:
   stage: test

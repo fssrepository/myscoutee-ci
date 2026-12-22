@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 
 from catalog import read_catalog, consumers
+from frontend import framework
 from version import plan, VERSION, release_kind
 import terraform_module
 
@@ -37,6 +38,23 @@ def run(*args, cwd=None, capture=False, **kwargs):
 def base_maven_version(version):
     if not VERSION.fullmatch(version): raise ValueError('Invalid Base version')
     return version + ('-java' if tuple(map(int,version.split('.'))) >= (1,6,0) else '')
+
+
+def publish_maven_file(repository, username, name, content):
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
+        raise ValueError('Invalid GitHub repository')
+    if '..' in Path(name).parts or name.startswith('/'):
+        raise ValueError('Invalid Maven artifact path')
+    auth = base64.b64encode((username + ':' + required('GH_TOKEN')).encode()).decode()
+    url = 'https://maven.pkg.github.com/' + repository + '/' + urllib.parse.quote(name, safe='/')
+    headers = {'Authorization': 'Basic ' + auth}
+    request = urllib.request.Request(url, data=content, method='PUT',
+        headers={**headers, 'Content-Type': 'application/octet-stream'})
+    with urllib.request.urlopen(request, timeout=180) as response:
+        response.read()
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=180) as response:
+        if hashlib.sha256(response.read()).digest() != hashlib.sha256(content).digest():
+            raise ValueError('Published Maven artifact differs: ' + name)
 
 
 def digest(path):
@@ -67,10 +85,16 @@ class Project:
             expected={'project':self.name,**{k:v for k,v in self.spec.items() if k!='workspace_path'}}
             if local!=expected: raise ValueError('Project CI metadata differs from the pinned catalog; update both together')
         self.kind = self.spec['type']
-        if self.spec.get('frontend'):
-            checkout=Path(self.projects[self.spec['frontend']]['workspace_path'])
-            self.frontend_dir=checkout.relative_to(self.name).as_posix()
+        self.base_matrix = self.kind == 'java-base' and (self.root/'config/packaging/packages.py').is_file()
+        if self.kind=='application':
+            self.frontend_dir='frontend'
+            if self.spec.get('frontend'):
+                checkout=Path(self.projects[self.spec['frontend']]['workspace_path'])
+                self.frontend_dir=checkout.relative_to(self.name).as_posix()
+            self.frontend_dir += '/' + framework()
             os.environ['MYSCOUTEE_FRONTEND_DIR']=str(self.root/self.frontend_dir)
+        elif self.kind=='frontend':
+            self.frontend_dir=framework()
         self.state = self.root/'.lab'
         self.dist = self.state/'dist'
         self.state.mkdir(exist_ok=True)
@@ -120,6 +144,7 @@ class Project:
         self.npm('config/packaging', 'run', *args)
 
     def checkout_submodules(self, root, spec):
+        if not (root/'.gitmodules').exists(): return
         for role in ('frontend','server'):
             project=spec.get(role)
             if not project: continue
@@ -137,7 +162,8 @@ class Project:
         self.checkout_submodules(self.root, self.spec)
         baseline = os.environ.get('LAB_BASE_VERSION')
         if not baseline and (self.root/'VERSION').exists(): baseline=(self.root/'VERSION').read_text().strip()
-        if not baseline and (self.root/'package.json').exists(): baseline=json.loads((self.root/'package.json').read_text()).get('version')
+        package=self.root/(self.frontend_dir if self.kind=='frontend' else '.')/'package.json'
+        if not baseline and package.exists(): baseline=json.loads(package.read_text()).get('version')
         tags = self.cmd('git','tag','--list','v*',capture=True).splitlines()
         stable = [t[1:] for t in tags if VERSION.fullmatch(t[1:])]
         if not baseline and stable: baseline=max(stable,key=lambda x:tuple(map(int,x.split('.'))))
@@ -159,14 +185,17 @@ class Project:
         self.plan_file.write_text(json.dumps(self.release,indent=2)+'\n')
         # Versions change only in the isolated pipeline tree. Release tags will
         # contain this exact tested source, including updated dependency locks.
+        embedded=self.kind=='application' and not self.spec.get('frontend')
         for filename in ['package.json','package-lock.json']:
-            path=self.root/filename
-            if path.exists() and self.kind in ('npm','angular-library','frontend'):
+            path=(self.root/self.frontend_dir if embedded or self.kind=='frontend' else self.root)/filename
+            if path.exists() and (embedded or self.kind in ('npm','angular-library','frontend')):
                 data=json.loads(path.read_text()); data['version']=self.release['version']
                 if '' in data.get('packages',{}): data['packages']['']['version']=self.release['version']
                 path.write_text(json.dumps(data,indent=2)+'\n')
         if (self.root/'VERSION').exists(): (self.root/'VERSION').write_text(self.release['version']+'\n')
-        if self.kind == 'java-base':
+        if self.base_matrix:
+            self.cmd('python3','config/packaging/packages.py','set-version',self.release['version'])
+        elif self.kind == 'java-base':
             path=self.root/'server/java/gradle.properties'
             path.write_text(re.sub(r'^version=.*$', 'version='+base_maven_version(self.release['version']),path.read_text(),flags=re.M))
         if self.kind=='application':
@@ -197,6 +226,9 @@ class Project:
 
     def dependencies(self):
         self.consume_upstream()
+        if self.base_matrix:
+            # All matrix jobs must package the same versioned, clean revision.
+            self.snapshot()
         revision=os.environ.get('LAB_MICROSERVICES_REVISION')
         if self.kind=='application' and revision:
             if not re.fullmatch(r'[a-f0-9]{40}',revision): raise ValueError('Pin LAB_MICROSERVICES_REVISION to a commit')
@@ -204,7 +236,7 @@ class Project:
             if not target.exists(): self.cmd('git','-c','credential.helper=','clone',required('LAB_SOURCE_BASE')+'/myscoutee-microservices.git',target)
             self.cmd('git','checkout','--detach',revision,cwd=target)
         if self.kind in ('npm','angular-library','frontend'):
-            self.npm('.', 'ci','--ignore-scripts','--no-audit','--no-fund')
+            self.npm(self.frontend_dir if self.kind=='frontend' else '.', 'ci','--ignore-scripts','--no-audit','--no-fund')
         if self.kind == 'application':
             for directory in (self.frontend_dir,'config/packaging','tests/e2e','tests/qa'):
                 if (self.root/directory/'package-lock.json').exists():
@@ -231,18 +263,35 @@ class Project:
             package=required('LAB_UPSTREAM_PACKAGE')
             changed=False
             directories=('.',self.frontend_dir,'config/packaging','tests/e2e','tests/qa') if self.kind=='application' else ('.',)
+            if self.kind=='frontend': directories=(self.frontend_dir,)
+            if self.kind=='java-base': directories=('frontend/angular',)
             for directory in directories:
                 path=self.root/directory/'package.json'
                 if not path.exists(): continue
                 data=json.loads(path.read_text())
-                for section in ('dependencies','devDependencies'):
+                for section in ('dependencies','devDependencies','peerDependencies'):
                     if package in data.get(section,{}):
                         data[section][package]=version; changed=True
                         path.write_text(json.dumps(data,indent=2)+'\n')
                         self.npm(directory,'install','--package-lock-only','--ignore-scripts','--no-audit','--no-fund')
             if not changed: raise ValueError('Upstream npm package is not declared by consumer')
         elif event_type=='java-base':
-            path=self.root/'java/gradle/libs.versions.toml'
+            if self.kind in ('application','frontend') and tuple(map(int,version.split('.'))) >= (1,6,0):
+                directory=self.frontend_dir
+                manifest=self.root/directory/'package.json'
+                if manifest.is_file():
+                    for workspace, section, package, target in [
+                            (directory, 'dependencies', '@fssrepository/myscoutee-base', Path(directory).name),
+                            (str(Path(directory).parent/'mobile'), 'devDependencies', '@fssrepository/myscoutee-base-mobile', 'mobile')]:
+                        manifest=self.root/workspace/'package.json'
+                        data=json.loads(manifest.read_text())
+                        if package not in data[section]: raise ValueError('Missing Base dependency '+package)
+                        data[section][package]=version+'-'+target
+                        manifest.write_text(json.dumps(data,indent=2)+'\n')
+                        self.npm(workspace,'install','--package-lock-only','--ignore-scripts','--no-audit','--no-fund')
+            if self.kind=='frontend': return
+            server=self.root/'server/app' if self.kind=='application' else self.root
+            path=server/'java/gradle/libs.versions.toml'
             text,count=re.subn(r'^base\s*=\s*"[^"]+"',f'base = "{base_maven_version(version)}"',path.read_text(),flags=re.M)
             if count!=1: raise ValueError('Expected exactly one base version owner')
             path.write_text(text)
@@ -295,7 +344,7 @@ class Project:
             if 'check' in data.get('scripts',{}): self.npm('.','run','check')
             self.npm('.','test')
             if 'test:package' in data.get('scripts',{}): self.npm('.','run','test:package')
-        elif self.kind=='frontend': self.npm('.','test','--','--watch=false')
+        elif self.kind=='frontend': self.npm(self.frontend_dir,'test','--','--watch=false')
         elif self.kind=='go-image':
             self.cmd('go','test','-race',*(['-p','1'] if self.name=='myscoutee-registry' else []),'./...')
         elif self.kind=='java-base': self.cmd('./gradlew','--no-daemon','--parallel','check',cwd=self.root/'server/java')
@@ -323,10 +372,14 @@ class Project:
             self.npm('.','run','build')
             self.npm('.','run','prepare:release')
         elif self.kind=='frontend':
-            self.npm('.','run','build:prod')
+            self.npm(self.frontend_dir,'run','build:prod')
             # Pages reflects the released source version, not the next candidate.
-            self.cmd('npm','--prefix','.','run','build:github',
+            self.cmd('npm','--prefix',self.frontend_dir,'run','build:github',
                 env=dict(os.environ,MYSCOUTEE_VERSION=self.release['previous']))
+        elif self.base_matrix:
+            directory=self.state/'base-distribution'
+            self.cmd('python3','config/packaging/packages.py','collect','--output',directory)
+            shutil.copytree(directory,self.dist,dirs_exist_ok=True)
         elif self.kind=='java-base': self.cmd('./gradlew','--no-daemon','--parallel','publishRelease','releaseArchive','-x','test',cwd=self.root/'server/java')
         elif self.kind=='java-client': self.cmd('./gradlew','--no-daemon','releaseArchive','distZip','-x','test')
         elif self.kind=='python-deb':
@@ -341,12 +394,21 @@ class Project:
             image_id=self.cmd('docker','image','inspect','--format','{{.Id}}',image,capture=True)
             (self.state/'images.json').write_text(json.dumps([{'reference':image,'imageId':image_id}],indent=2)+'\n')
         elif self.kind=='application':
+            self.cmd('bash','-ec','source "$1"; language="$(release_backend_language "$2")"; '
+                     'release_server_build_context "$2" "$3" "$language"',
+                     '_',self.packaging/'release/lib/release-config.sh',self.root/'server',
+                     'https://github.com/fssrepository/myscoutee-base.git')
             self.packaging_command('release','--','build-production')
             self.capture_application_images()
         else: print('No separate compilation for this project type.')
 
     def kvm_lock(self):
-        language=os.environ.get('SERVER_LANGUAGE','java')
+        language=os.environ.get('SERVER_LANGUAGE')
+        config=self.root/'server/.env'
+        if language is None and config.is_file():
+            language=next((line.partition('=')[2] for line in config.read_text().splitlines()
+                           if line.startswith('SERVER_LANGUAGE=')),None)
+        language=language or 'go'
         if language not in ('java','go','rust'):
             raise ValueError('SERVER_LANGUAGE must be java, go or rust')
         filename='images.lock.json' if language=='java' else f'images.{language}.lock.json'
@@ -454,14 +516,14 @@ class Project:
             if os.environ.get('LAB_PARTIAL_DATA')=='true':
                 self.packaging_command('release','--','package-partial-release-data',str(self.dist/'partial-data'))
                 self.cmd('tar','-czf',self.dist/'partial-data.tar.gz','-C',self.dist,'partial-data')
-        elif self.kind in ('java-base','java-client','python-deb'):
+        elif not self.base_matrix and self.kind in ('java-base','java-client','python-deb'):
             import shutil
             patterns={'java-base':['server/java/build/releases/*'], 'java-client':['build/releases/*','build/distributions/*','build/libs/*.jar'], 'python-deb':['dist/*.deb']}[self.kind]
             for pattern in patterns:
                 for path in self.root.glob(pattern):
                     if path.is_file(): shutil.copy2(path,self.dist/path.name)
         elif self.kind=='frontend':
-            self.cmd('tar','-czf',self.dist/(self.name+'-'+version+'-pages.tar.gz'),'-C','docs','.')
+            self.cmd('tar','-czf',self.dist/(self.name+'-'+version+'-pages.tar.gz'),'-C',self.frontend_dir+'/docs','.')
         elif self.kind in ('source','legacy-source','ci'):
             self.cmd('git','archive','--format=tar.gz','--prefix='+self.name+'-'+version+'/',
                      '-o',self.dist/(self.name+'-'+version+'.tar.gz'),'HEAD')
@@ -622,6 +684,9 @@ class Project:
             if not (self.dist/deb).is_file(): return []
             names=[deb,deb+'.sha256',f'{name}-release_{version}{suffix}.json',
                    'release-public.pem',f'myscoutee-update{suffix}.json']
+        elif self.base_matrix:
+            packages=json.loads((self.dist/'base-packages.json').read_text())['packages']
+            names=['base-packages.json', *(p['file'] for p in packages)]
         elif self.kind=='python-deb':
             names=[p.name for p in sorted(self.dist.glob(f'*_{version}_*.deb'))]
         elif self.kind=='java-client':
@@ -629,6 +694,29 @@ class Project:
         else:
             return []
         return [self.dist/name for name in names if (self.dist/name).is_file()]
+
+    def verify_base_packages(self):
+        manifest=json.loads((self.dist/'base-packages.json').read_text())
+        plan=json.loads(self.cmd('python3','config/packaging/packages.py','plan',
+            env=dict(os.environ,BASE_TARGETS='all'),capture=True))
+        revision=self.cmd('git','rev-parse','HEAD',capture=True)
+        if (manifest['version']!=self.release['version'] or plan['version']!=manifest['version']
+                or manifest['revision']!=revision
+                or [p['target'] for p in manifest['packages']]!=plan['target']):
+            raise ValueError('Only a complete Base matrix at the tested revision may be released')
+        for package in manifest['packages']:
+            if (package['revision']!=revision or package['version']!=plan['version']+'-'+package['target']
+                    or Path(package['file']).name!=package['file']
+                    or digest(self.dist/package['file'])!=package['sha256']):
+                raise ValueError('Base package differs from the verified matrix')
+        return manifest['packages']
+
+    def publish_npm_archive(self,archive,package,version):
+        registry=required('LAB_NPM_REGISTRY')
+        self.cmd('npm','publish',archive,'--registry',registry,'--ignore-scripts')
+        actual=self.cmd('npm','view',package+'@'+version,'dist.integrity','--registry',registry,capture=True)
+        expected='sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+        if actual!=expected: raise ValueError('Published npm bytes differ from tested tarball')
 
     def release_phase(self):
         if required('CI_COMMIT_BRANCH')!=required('CI_DEFAULT_BRANCH'):
@@ -657,12 +745,18 @@ class Project:
         elif self.kind=='application': required('LAB_SIGNING_KEY')
         if self.kind in ('npm','angular-library'):
             archive=next(self.dist.glob('*.tgz'))
-            registry=required('LAB_NPM_REGISTRY')
-            self.cmd('npm','publish',archive,'--registry',registry,'--ignore-scripts')
             package=json.loads((self.root/'package.json').read_text())['name']
-            actual=self.cmd('npm','view',package+'@'+self.release['version'],'dist.integrity','--registry',registry,capture=True)
-            expected='sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
-            if actual!=expected: raise ValueError('Published npm bytes differ from tested tarball')
+            self.publish_npm_archive(archive,package,self.release['version'])
+        elif self.base_matrix:
+            packages=self.verify_base_packages()
+            required('LAB_NPM_REGISTRY')
+            self.publish_maven(repository)
+            for entry in packages:
+                target=entry['target']
+                if target in ('angular','react','nodejs','mobile'):
+                    directory={'angular':'frontend/angular','react':'frontend/react','mobile':'mobile','nodejs':'server/nodejs'}[target]
+                    name=json.loads((self.root/directory/'package.json').read_text())['name']
+                    self.publish_npm_archive(self.dist/entry['file'],name,entry['version'])
         elif self.kind in ('java-base','java-client'):
             self.publish_maven(repository)
         elif self.kind in ('go-image','nginx-image'):
@@ -813,23 +907,13 @@ class Project:
         archive=next(self.dist.glob('*-maven.zip'))
         import zipfile
         username=self.cmd('gh','api','user','--jq','.login',capture=True)
-        auth=base64.b64encode((username+':'+required('GH_TOKEN')).encode()).decode()
-        base='https://maven.pkg.github.com/'+repository
         with zipfile.ZipFile(archive) as source:
             version=self.release['version']
             if self.kind=='java-base': version=base_maven_version(version)
             entries=[n for n in source.namelist() if '/'+version+'/' in n and not n.endswith('/')]
             if not entries: raise ValueError('Maven release archive contains no versioned artifacts')
             for name in entries:
-                if '..' in Path(name).parts or name.startswith('/'): raise ValueError('Invalid Maven artifact path')
-                content=source.read(name)
-                url=base+'/'+urllib.parse.quote(name,safe='/')
-                request=urllib.request.Request(url,data=content,method='PUT',headers={'Authorization':'Basic '+auth,'Content-Type':'application/octet-stream'})
-                with urllib.request.urlopen(request,timeout=180) as response: response.read()
-                request=urllib.request.Request(url,headers={'Authorization':'Basic '+auth})
-                with urllib.request.urlopen(request,timeout=180) as response:
-                    actual=hashlib.sha256(response.read()).digest()
-                if actual!=hashlib.sha256(content).digest(): raise ValueError('Published Maven artifact differs: '+name)
+                publish_maven_file(repository, username, name, source.read(name))
 
     def push_github_tag(self, repository, tag):
         if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repository): raise ValueError('Invalid GitHub repository')

@@ -15,7 +15,9 @@
   },
   "myscoutee-base": {
     "type": "java-base",
-    "depends_on": [],
+    "depends_on": [
+      "myscoutee-components"
+    ],
     "variables": {
       "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-base"
     },
@@ -104,26 +106,15 @@
   "myscoutee-frontend": {
     "type": "frontend",
     "depends_on": [
-      "myscoutee-components"
+      "myscoutee-components",
+      "myscoutee-base"
     ],
-    "workspace_path": "myscoutee-backend/myscoutee-frontend",
+    "workspace_path": "myscoutee-backend/frontend",
     "variables": {
       "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-frontend"
     },
     "release_notes": "guides/releases/v{version}.md",
     "release_name": "MyScoutee Frontend"
-  },
-  "myscoutee-template-frontend": {
-    "type": "frontend",
-    "depends_on": [
-      "myscoutee-components"
-    ],
-    "workspace_path": "myscoutee-template/frontend",
-    "variables": {
-      "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-template-frontend"
-    },
-    "release_notes": "guides/releases/v{version}.md",
-    "release_name": "MyScoutee Template Frontend"
   },
   "myscoutee-backend": {
     "type": "application",
@@ -159,8 +150,8 @@
   "myscoutee-template": {
     "type": "application",
     "depends_on": [
-      "myscoutee-template-frontend",
-      "myscoutee-template-server",
+      "myscoutee-components",
+      "myscoutee-base",
       "myscoutee-packaging",
       "myscoutee-nginx",
       "myscoutee-mcp",
@@ -168,7 +159,6 @@
       "myscoutee-e2e",
       "myscoutee-qa"
     ],
-    "frontend": "myscoutee-template-frontend",
     "deploy": [
       "kvm",
       "vmware",
@@ -182,8 +172,7 @@
       "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS": "1.5.0"
     },
     "release_notes": "guides/releases/v{version}.md",
-    "release_name": "MyScoutee Template",
-    "server": "myscoutee-template-server"
+    "release_name": "MyScoutee Template"
   },
   "myscoutee-client": {
     "type": "java-client",
@@ -271,16 +260,6 @@
     "workspace_path": "myscoutee-backend/server/app",
     "variables": {
       "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-server"
-    }
-  },
-  "myscoutee-template-server": {
-    "type": "source",
-    "depends_on": [
-      "myscoutee-base"
-    ],
-    "workspace_path": "myscoutee-template/server/app",
-    "variables": {
-      "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-template-server"
     }
   }
 }

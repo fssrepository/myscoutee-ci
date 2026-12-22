@@ -1,0 +1,199 @@
+name: Package a frontend release
+on:
+  workflow_call:
+    inputs:
+      android:
+        type: boolean
+        default: true
+      version:
+        type: string
+        default: '1.6.0'
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_PROPERTIES_BASE64:
+        required: false
+      ANDROID_GOOGLE_SERVICES_BASE64:
+        required: false
+      FRONTEND_RELEASE_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  FRONTEND_FRAMEWORK: ${{ vars.FRONTEND_FRAMEWORK || 'angular' }}
+  FRONTEND_ANDROID: ${{ inputs.android }}
+  ANDROID_SIGN: ${{ github.ref_type == 'tag' && github.event_name == 'push' && vars.ANDROID_SIGN || 'false' }}
+  MYSCOUTEE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+      revision: ${{ steps.plan.outputs.revision }}
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - &library
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: fssrepository/myscoutee-ci
+          ref: ${{ job.workflow_sha }}
+          path: .lab/library
+          persist-credentials: false
+      - &source
+        name: Resolve only the pinned frontend
+        run: |
+          set -euo pipefail
+          if [[ -f .gitmodules ]]; then git submodule update --init -- frontend; fi
+          if [[ -d angular ]]; then app=.; else app=frontend; fi
+          [[ "$FRONTEND_FRAMEWORK" == angular || "$FRONTEND_FRAMEWORK" == react ]]
+          test -f "$app/$FRONTEND_FRAMEWORK/package.json" || { echo "Missing $app/$FRONTEND_FRAMEWORK/package.json" >&2; exit 1; }
+          echo "APP=$app" >> "$GITHUB_ENV"
+          version=${MYSCOUTEE_VERSION#v}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "MYSCOUTEE_VERSION=$version" >> "$GITHUB_ENV"
+      - &node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: ${{ env.APP }}/angular/.nvmrc
+          registry-url: https://npm.pkg.github.com
+          scope: '@fssrepository'
+      - id: plan
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=()
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$MYSCOUTEE_VERSION" ]]
+            flags+=(--publish)
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$MYSCOUTEE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "revision=$(git -C "$APP" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [[ "$FRONTEND_ANDROID" == true ]]; then
+            echo 'targets=["web","android"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'targets=["web"]' >> "$GITHUB_OUTPUT"
+          fi
+          python3 .lab/library/scripts/frontend.py build "${flags[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-input
+          path: build/frontend/
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.build.outputs.targets) }}
+    steps:
+      - *checkout
+      - *library
+      - *source
+      - *node
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-input
+          path: build/frontend
+      - uses: actions/setup-java@v5
+        if: matrix.target == 'android'
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install Android SDK packages
+        if: matrix.target == 'android'
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+      - env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+          ANDROID_KEYSTORE_BASE64: ${{ matrix.target == 'android' && env.ANDROID_SIGN == 'true' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
+          ANDROID_PROPERTIES_BASE64: ${{ matrix.target == 'android' && env.ANDROID_SIGN == 'true' && secrets.ANDROID_PROPERTIES_BASE64 || '' }}
+          ANDROID_GOOGLE_SERVICES_BASE64: ${{ matrix.target == 'android' && needs.build.outputs.publish == 'true' && secrets.ANDROID_GOOGLE_SERVICES_BASE64 || '' }}
+          PUBLISH: ${{ needs.build.outputs.publish }}
+        run: python3 .lab/library/scripts/frontend.py "$TARGET" ${PUBLISH:+--publish}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.target }}
+          path: build/packages/${{ matrix.target }}/
+          if-no-files-found: error
+
+  distribution:
+    needs: [build, package]
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *library
+      - *source
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: build/packages
+      - env:
+          PUBLISH: ${{ needs.build.outputs.publish }}
+        run: |
+          for target in web android; do
+            if [[ -d "build/packages/package-$target" ]]; then mv "build/packages/package-$target" "build/packages/$target"; fi
+          done
+          python3 .lab/library/scripts/frontend.py collect ${PUBLISH:+--publish}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-${{ needs.build.outputs.version }}
+          path: build/distribution/
+          if-no-files-found: error
+
+  release:
+    needs: [build, distribution]
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - *library
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-${{ needs.build.outputs.version }}
+          path: build/distribution
+      - name: Check release access before publishing any package
+        if: github.repository == 'fssrepository/myscoutee-backend'
+        env:
+          GH_TOKEN: ${{ secrets.FRONTEND_RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?Set FRONTEND_RELEASE_TOKEN to publish to the pinned frontend repository}"
+          gh api repos/fssrepository/myscoutee-frontend --jq '.permissions.push' | grep -qx true
+      - name: Store the unsigned APK in the calling repository's GitHub Packages registry
+        if: inputs.android && env.ANDROID_SIGN == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FRONTEND_REVISION: ${{ needs.build.outputs.revision }}
+        run: python3 .lab/library/scripts/frontend.py publish-unsigned-apk
+      - name: Publish web and Android together from the verified distribution
+        env:
+          GH_TOKEN: ${{ github.repository != 'fssrepository/myscoutee-backend' && github.token || secrets.FRONTEND_RELEASE_TOKEN }}
+          REVISION: ${{ needs.build.outputs.revision }}
+        run: |
+          set -euo pipefail
+          owner=$GITHUB_REPOSITORY
+          if [[ "$owner" == fssrepository/myscoutee-backend ]]; then owner=fssrepository/myscoutee-frontend; fi
+          if gh release view "$GITHUB_REF_NAME" -R "$owner" >/dev/null 2>&1; then
+            test "$(gh api "repos/$owner/commits/$GITHUB_REF_NAME" --jq .sha)" = "$REVISION"
+            gh release upload "$GITHUB_REF_NAME" -R "$owner" build/distribution/*
+          else
+            gh release create "$GITHUB_REF_NAME" -R "$owner" --target "$REVISION" --title "$GITHUB_REF_NAME" --notes "" build/distribution/*
+          fi

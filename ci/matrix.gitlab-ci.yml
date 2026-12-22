@@ -1,0 +1,109 @@
+# Opt-in qualification on the actual source revision. No downstream or deployment jobs.
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "api" && $LAB_MATRIX_CHECK == "true" && $CI_COMMIT_BRANCH'
+
+stages: [build, package, verify, release]
+
+default:
+  tags: [lab-build]
+  before_script:
+    - |
+      set -eu
+      test "$(git rev-parse HEAD)" = "$CI_COMMIT_SHA"
+      export MATRIX_LIB="$CI_PROJECT_DIR/.lab/library"
+      mkdir -p .lab "$(git rev-parse --git-path info)"
+      echo '/.lab/' >> "$(git rev-parse --git-path info/exclude)"
+      umask 022
+      # The private shell runner checks out files with umask 077. Preserve the
+      # Git executable bit but match npm package modes on GitHub runners.
+      git ls-files --stage -z | python3 -c '
+      import os, sys
+      for row in sys.stdin.buffer.read().split(b"\0"):
+          if row.startswith((b"100644 ", b"100755 ")):
+              mode, path = row.split(b"\t", 1)
+              os.chmod(path, int(mode[3:6], 8))'
+
+      git init -q "$MATRIX_LIB"
+      printf '%s\n' '#!/bin/sh' 'case "$1" in *Username*) echo gitlab-ci-token;; *) printf "%s\n" "$CI_JOB_TOKEN";; esac' > .lab/askpass
+      chmod 700 .lab/askpass
+      GIT_ASKPASS="$CI_PROJECT_DIR/.lab/askpass" GIT_TERMINAL_PROMPT=0 git -C "$MATRIX_LIB" -c credential.helper= fetch -q --depth=1 "$CI_SERVER_URL/$LAB_CI_PATH.git" "$LAB_CI_REF"
+      git -C "$MATRIX_LIB" checkout -q --detach "$LAB_CI_REF"
+      test "$(git -C "$MATRIX_LIB" rev-parse HEAD)" = "$LAB_CI_REF"
+
+variables:
+  GIT_STRATEGY: clone
+  GIT_SUBMODULE_STRATEGY: none
+  GIT_DEPTH: "1"
+  FRONTEND_ANDROID: "true"
+  ANDROID_SIGN: "false"
+  MYSCOUTEE_VERSION: "1.6.0"
+
+base:package:
+  stage: build
+  rules:
+    - exists: [config/packaging/packages.py]
+  parallel:
+    matrix:
+      - BASE_TARGET: [java, go, rust, python, nodejs, dotnet, php, angular, react, mobile]
+  script:
+    - python3 config/packaging/packages.py build "$BASE_TARGET"
+  artifacts:
+    paths: [build/packages/]
+    expire_in: 1 day
+
+base:verify:
+  stage: verify
+  rules:
+    - exists: [config/packaging/packages.py]
+  script:
+    - python3 config/packaging/packages.py collect
+    - cat build/distribution/base-packages.json
+  artifacts:
+    paths: [build/distribution/]
+    expire_in: 1 day
+
+matrix:release:
+  stage: release
+  when: manual
+  allow_failure: false
+  script:
+    - python3 "$MATRIX_LIB/scripts/matrix_release.py"
+
+frontend:build:
+  stage: build
+  rules:
+    - exists: [angular/angular.json, frontend/mobile/package.json]
+  script:
+    - python3 "$MATRIX_LIB/scripts/frontend.py" build
+  artifacts:
+    paths: [build/frontend/]
+    expire_in: 1 day
+
+frontend:package:
+  stage: package
+  needs: [frontend:build]
+  parallel:
+    matrix:
+      - FRONTEND_TARGET: [web, android]
+  rules:
+    - if: '$FRONTEND_TARGET == "android" && $FRONTEND_ANDROID == "false"'
+      when: never
+    - exists: [angular/angular.json, frontend/mobile/package.json]
+  script:
+    - python3 "$MATRIX_LIB/scripts/frontend.py" "$FRONTEND_TARGET"
+  artifacts:
+    paths: [build/packages/]
+    expire_in: 1 day
+
+frontend:verify:
+  stage: verify
+  needs: [frontend:package]
+  rules:
+    - exists: [angular/angular.json, frontend/mobile/package.json]
+  script:
+    - python3 "$MATRIX_LIB/scripts/frontend.py" collect
+    - cat build/distribution/frontend-packages.json
+  artifacts:
+    paths: [build/distribution/]
+    expire_in: 1 day

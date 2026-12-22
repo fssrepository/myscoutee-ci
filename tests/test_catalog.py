@@ -1,3 +1,4 @@
+import runpy
 import sys
 from pathlib import Path
 import unittest
@@ -15,11 +16,28 @@ class CatalogTests(unittest.TestCase):
                 self.assertLess(result.index(dependency), result.index(name))
 
     def test_template_never_inherits_backend_only_services(self):
-        chain = order(read_catalog(), ['myscoutee-template'])
-        self.assertIn('myscoutee-template-frontend', chain)
+        projects = read_catalog()
+        chain = order(projects, ['myscoutee-template'])
+        self.assertNotIn('server', projects['myscoutee-template'])
+        self.assertIn('myscoutee-template', consumers(projects, 'myscoutee-base'))
+        self.assertNotIn('frontend',projects['myscoutee-template'])
+        self.assertNotIn('myscoutee-template-frontend', projects)
+        self.assertIn('myscoutee-components', chain)
+        self.assertIn('myscoutee-frontend',consumers(projects,'myscoutee-base'))
         self.assertNotIn('myscoutee-backend', chain)
         self.assertNotIn('myscoutee-payment-simulator', chain)
         self.assertNotIn('myscoutee-registry', chain)
+
+    def test_mobile_build_input_is_only_generated_for_netcup_deployments(self):
+        script = Path(__file__).resolve().parents[1]/'scripts/install-project-ci.py'
+        files = runpy.run_path(str(script))['files']
+        for name, spec in read_catalog().items():
+            with self.subTest(project=name):
+                actions = files(name, spec)['github-actions.yml']
+                expected = 1 if 'netcup' in spec.get('deploy', []) else 0
+                self.assertEqual(actions.count('      mobile_builds:\n'), expected)
+                self.assertEqual(actions.count('LAB_MOBILE_BUILDS: ${{ inputs.mobile_builds }}'), expected)
+                self.assertIn('      candidate:\n', actions)
 
     def test_fixture_relationship_is_not_a_release_cycle(self):
         data = read_catalog()
@@ -27,7 +45,7 @@ class CatalogTests(unittest.TestCase):
         self.assertLess(order(data).index('myscoutee-packaging'), order(data).index('myscoutee-backend'))
 
     def test_components_release_triggers_both_frontends(self):
-        self.assertEqual(consumers(read_catalog(),'myscoutee-components'), ['myscoutee-frontend','myscoutee-template-frontend'])
+        self.assertEqual(consumers(read_catalog(),'myscoutee-components'), ['myscoutee-base','myscoutee-frontend','myscoutee-template'])
 
     def test_cycles_and_unknown_dependencies_fail(self):
         with self.assertRaises(ValueError):

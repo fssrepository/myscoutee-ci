@@ -2,6 +2,7 @@
 """Materialize each repository's thin, versioned config/ci entry from the catalog."""
 import argparse
 import json
+import re
 from pathlib import Path
 from catalog import read_catalog, MANUAL_BUILD_TYPES
 
@@ -14,8 +15,13 @@ def files(name,spec):
         'include:\n  - project: "$LAB_CI_PATH"\n    ref: "$LAB_CI_REF"\n    file: /ci/project.gitlab-ci.yml\n')
     pipeline='# Shared steps are pinned by the lab bootstrap; project settings stay here.\n'+include
     pipeline+='variables:\n'+''.join('  '+k+': '+json.dumps(v)+'\n' for k,v in sorted(variables.items()))
+    actions=(Path(__file__).resolve().parents[1]/'examples/github-actions.yml').read_text()
+    if 'netcup' not in spec.get('deploy', []):
+        # Keep the optional Netcup input and its environment binding together.
+        actions=re.sub(r'^      mobile_builds:\n(?:        [^\n]*\n)+', '', actions, flags=re.M)
+        actions=re.sub(r'^      LAB_MOBILE_BUILDS: .*\n', '', actions, flags=re.M)
     return {'project.json':json.dumps(descriptor,indent=2)+'\n','pipeline.yml':pipeline,
-            'github-actions.yml':(Path(__file__).resolve().parents[1]/'examples/github-actions.yml').read_text()}
+            'github-actions.yml':actions}
 
 
 def main():

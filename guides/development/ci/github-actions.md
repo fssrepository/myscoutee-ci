@@ -7,6 +7,10 @@ this task does not install, dispatch, run or separately qualify it. Existing
 GitHub workflows and Pages retain their previous settings. Repository-wide
 Actions disabling is not part of this setup; only the new conversion is inactive.
 
+`scripts/install-project-ci.py` includes the optional `mobile_builds` input
+and its `LAB_MOBILE_BUILDS` binding only for projects whose `deploy` list
+in `ci/projects.json` includes `netcup`.
+
 ## Correspondence
 
 | GitLab | GitHub Actions |

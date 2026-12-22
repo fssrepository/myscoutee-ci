@@ -145,7 +145,7 @@ class CandidateTests(unittest.TestCase):
                 'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee-backend',
                 'LAB_MICROSERVICES_SOURCE': '/owned/runtime'}, clear=True):
             candidate = Project()
-            lock = candidate.root / 'config/microservices/deploy/images.lock.json'
+            lock = candidate.root / 'config/microservices/deploy/images.go.lock.json'
             lock.parent.mkdir(parents=True)
             lock.write_text(json.dumps({'images': {'help': {'source': 'help:1', 'id': 'sha256:original'}}}))
             plan = candidate.root / 'server/build/microservices/assembly-image-plan.json'
@@ -214,7 +214,7 @@ class CandidateTests(unittest.TestCase):
                     patch.dict(os.environ, {**environment, 'CI_PROJECT_DIR': directory}, clear=True):
                 candidate = Project()
                 candidate.release = {'version': '1.5.1', 'delivery': 'partial'}
-                self.assertEqual(candidate.frontend_dir, 'myscoutee-frontend' if name == 'myscoutee-backend' else 'frontend')
+                self.assertEqual(candidate.frontend_dir, 'frontend/angular')
                 package = 'myscoutee' if name == 'myscoutee-backend' else name
                 policy = candidate.root / 'config/packaging/release-project.json'
                 policy.parent.mkdir(parents=True)
@@ -360,7 +360,7 @@ class CandidateTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('git'), 'Native Git prepare integration')
     def test_base_version_belongs_to_the_java_source_owner(self):
-        for name, folder in [('myscoutee-server','java'), ('myscoutee-template-server','java')]:
+        for name, folder in [('myscoutee-server','java'), ('myscoutee-template','server/app/java')]:
             with self.subTest(project=name), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
                     'CI_PROJECT_DIR':directory, 'CI_PROJECT_NAME':name,
                     'LAB_UPSTREAM_PROJECT':'myscoutee-base', 'LAB_UPSTREAM_VERSION':'1.5.2'}, clear=True):
@@ -373,17 +373,47 @@ class CandidateTests(unittest.TestCase):
                 Project().consume_upstream()
                 self.assertEqual(versions.read_text(),'[versions]\nbase = "1.6.0-java"\n')
 
-    def test_application_consumes_the_exact_server_commit(self):
-        for project, server in [('myscoutee-backend','myscoutee-server'), ('myscoutee-template','myscoutee-template-server')]:
+    def test_angular_dependency_follows_base_release_without_a_template_gitlink(self):
+        for name, folder in [('myscoutee-template','frontend/angular'), ('myscoutee-frontend','angular')]:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
+                    'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name,
+                    'LAB_UPSTREAM_PROJECT':'myscoutee-base','LAB_UPSTREAM_VERSION':'1.6.1'},clear=True):
+                project=Project()
+                manifest=Path(directory)/folder/'package.json'
+                manifest.parent.mkdir(parents=True,exist_ok=True)
+                package='@fssrepository/myscoutee-base'
+                manifest.write_text(json.dumps({'dependencies':{package:'1.6.0-angular'}}))
+                mobile=manifest.parent.parent/'mobile/package.json'
+                mobile.parent.mkdir()
+                mobile.write_text(json.dumps({'devDependencies':{package+'-mobile':'1.6.0-mobile'}}))
+                if name=='myscoutee-template':
+                    versions=Path(directory)/'server/app/java/gradle/libs.versions.toml'
+                    versions.parent.mkdir(parents=True)
+                    versions.write_text('base = "1.6.0-java"\n')
+                with patch.object(project,'cmd') as command:
+                    project.checkout_submodules(project.root,project.spec)
+                    command.assert_not_called()
+                    project.consume_upstream()
+                    self.assertEqual(command.call_count,2)
+                    for path in (folder,str(Path(folder).parent/'mobile')):
+                        command.assert_any_call('npm','--prefix',path,'install','--package-lock-only','--ignore-scripts','--no-audit','--no-fund')
+                self.assertEqual(json.loads(mobile.read_text())['devDependencies'][package+'-mobile'],'1.6.1-mobile')
+                self.assertEqual(json.loads(manifest.read_text())['dependencies'][package],'1.6.1-angular')
+                if name=='myscoutee-template': self.assertIn('1.6.1-java',versions.read_text())
+
+    def test_application_consumes_the_exact_submodule_commit(self):
+        for project, upstream, path, rejected in [
+                ('myscoutee-backend','myscoutee-server','server/app','myscoutee-base'),
+                ('myscoutee-backend','myscoutee-frontend','frontend','myscoutee-base')]:
             with self.subTest(project=project), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
                     'CI_PROJECT_DIR':directory, 'CI_PROJECT_NAME':project,
-                    'LAB_SOURCE_BASE':'https://unused.invalid/group','LAB_UPSTREAM_PROJECT':server,
+                    'LAB_SOURCE_BASE':'https://unused.invalid/group','LAB_UPSTREAM_PROJECT':upstream,
                     'LAB_UPSTREAM_VERSION':'1.5.2','LAB_UPSTREAM_REVISION':'a'*40},clear=True):
                 candidate=Project()
                 with patch.object(candidate,'cmd') as command:
                     candidate.consume_upstream()
-                    command.assert_called_with('git','checkout','--detach','a'*40,cwd=candidate.root/'server/app')
-                    os.environ['LAB_UPSTREAM_PROJECT']='myscoutee-base'
+                    command.assert_called_with('git','checkout','--detach','a'*40,cwd=candidate.root/path)
+                    os.environ['LAB_UPSTREAM_PROJECT']=rejected
                     with self.assertRaisesRegex(ValueError,'Unexpected upstream'):
                         candidate.consume_upstream()
 
@@ -398,7 +428,8 @@ class CandidateTests(unittest.TestCase):
                     (root/'server/.env.example').write_text('MYSCOUTEE_VERSION=1.5.2\n')
                     (root/'VERSION').write_text('1.5.2\n')
                 else:
-                    (root/'package.json').write_text('{"version":"1.5.2"}')
+                    (root/'angular').mkdir()
+                    (root/'angular/package.json').write_text('{"version":"1.5.2"}')
                 def git(*args): subprocess.run(['git',*args],cwd=root,check=True,capture_output=True)
                 git('init','-q')
                 git('-c','user.name=Fixture','-c','user.email=fixture@localhost.invalid','commit','--allow-empty','-qm','baseline')
@@ -468,7 +499,7 @@ class CandidateTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('git'), 'Native Git snapshot integration')
     def test_frontend_snapshot_excludes_generated_docs_and_private_configuration(self):
-        for name in ('myscoutee-frontend', 'myscoutee-template-frontend'):
+        for name in ('myscoutee-frontend',):
             with self.subTest(project=name), tempfile.TemporaryDirectory() as directory, \
                     patch.dict(os.environ, {'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': name}, clear=True):
                 root = Path(directory)

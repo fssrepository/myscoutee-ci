@@ -1,0 +1,238 @@
+"""One production web build, packaged alone or alongside its Android WebView."""
+import argparse
+import base64
+from contextlib import ExitStack, contextmanager
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+
+def framework():
+    name = os.environ.get('FRONTEND_FRAMEWORK') or 'angular'
+    if name not in ('angular', 'react'):
+        raise ValueError('Expected FRONTEND_FRAMEWORK=angular or react')
+    return name
+
+
+ROOT = Path.cwd()
+APP = ROOT if (ROOT / 'angular/angular.json').exists() else ROOT / 'frontend'
+WEB = APP / framework()
+MOBILE = APP / 'mobile'
+OUTPUT = ROOT / 'build/distribution'
+STAGE = ROOT / 'build/frontend'
+BASE = '86aaba42c023f7ab5a3199a67c07dbdab2a999d7'
+
+ANDROID_INPUTS = {
+    'ANDROID_KEYSTORE_BASE64': 'app/release.keystore',
+    'ANDROID_PROPERTIES_BASE64': 'keystore.properties',
+    'ANDROID_GOOGLE_SERVICES_BASE64': 'app/google-services.json',
+}
+
+
+def command(*args, cwd=APP, capture=False):
+    return subprocess.run(args, cwd=cwd, text=True, check=True,
+                          env={k: v for k, v in os.environ.items() if k not in ANDROID_INPUTS},
+                          stdout=subprocess.PIPE if capture else None).stdout
+
+
+def install(path):
+    command('npm', 'ci', '--prefer-offline', '--ignore-scripts', '--no-fund', '--no-audit', cwd=path)
+
+
+def snapshot(android):
+    """Until publication, build exact registry pins from their reviewed revisions."""
+    with tempfile.TemporaryDirectory() as name:
+        base = Path(name)
+        command('git', 'init', '-q', cwd=base)
+        command('git', 'fetch', '-q', '--depth=1', 'https://github.com/fssrepository/myscoutee-base.git', BASE, cwd=base)
+        command('git', 'checkout', '-q', '--detach', BASE, cwd=base)
+        if WEB.name == 'angular':
+            command('python3', '-c', 'from config.packaging.packages import cache_snapshot; cache_snapshot()', cwd=base)
+        client = base / 'frontend' / WEB.name
+        install(client)
+        command('npm', 'run', 'build', cwd=client)
+        for directory in ([client, base / 'mobile'] if android else [client]):
+            info = json.loads(command('npm', 'pack', '--json', '--ignore-scripts',
+                                      '--pack-destination', base, cwd=directory, capture=True))[0]
+            package = base / info['filename']
+            if directory == client:
+                command('npm', 'cache', 'add', package)
+            else:
+                shutil.copyfile(package, STAGE / 'mobile.tgz')
+
+
+def web(version, android, publish):
+    STAGE.mkdir(parents=True, exist_ok=True)
+    if not (WEB / 'package-lock.json').is_file():
+        raise ValueError(f'Missing frontend/{WEB.name}/package-lock.json')
+    deps = json.loads((WEB / 'package-lock.json').read_text())['packages']
+    components = deps.get('node_modules/@fssrepository/myscoutee-components')
+    if WEB.name == 'angular' and not components:
+        raise ValueError('Missing Angular Components lock')
+    pending = components and components['version'].endswith('-snapshot')
+    if pending and publish:
+        raise ValueError('Publish and lock the Components release before tagging the application')
+    if not publish and os.environ.get('CI') == 'true' and (pending or WEB.name == 'react'):
+        snapshot(android)
+    if publish and json.loads((WEB / 'package.json').read_text())['version'] != version:
+        raise ValueError('Tag and frontend version must agree')
+    install(WEB)
+    command('npm', 'run', 'build:prod', cwd=WEB)
+    if json.loads((WEB / 'prod/app-version.json').read_text())['version'] != version:
+        raise ValueError('Unexpected stamped version')
+    command('tar', '--sort=name', '--mtime=@0', '--owner=0', '--group=0', '--numeric-owner',
+            '--mode=u+rwX,go+rX,go-w', '-czf', STAGE / 'web.tar.gz', '-C', WEB / 'prod', '.')
+
+
+def flag(name, default):
+    value = os.environ.get(name) or default
+    if value not in ('true', 'false'):
+        raise ValueError(f'{name} must be true or false')
+    return value == 'true'
+
+
+@contextmanager
+def android_inputs(signed):
+    # Local builds can use their ignored files. CI inputs exist only for this build.
+    with ExitStack() as stack:
+        for key, name in ANDROID_INPUTS.items():
+            value = os.environ.get(key)
+            if value and (signed or key == 'ANDROID_GOOGLE_SERVICES_BASE64'):
+                path = MOBILE / 'android' / name
+                with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as file:
+                    stack.callback(path.unlink, missing_ok=True)
+                    file.write(base64.b64decode(value, validate=True))
+        yield
+
+
+def prepare_web():
+    prod = WEB / 'prod'
+    with tarfile.open(STAGE / 'web.tar.gz') as archive:
+        if not prod.exists():
+            with tempfile.TemporaryDirectory(dir=WEB) as name:
+                archive.extractall(name, filter='data')
+                Path(name).rename(prod)
+            return
+        files = {f.relative_to(prod) for f in prod.rglob('*') if f.is_file()}
+        for entry in archive:
+            if entry.isdir():
+                continue
+            path = Path(entry.name)
+            if (not entry.isfile() or path not in files
+                    or archive.extractfile(entry).read() != (prod / path).read_bytes()):
+                raise ValueError(f'Existing {WEB.name}/prod differs from the web build')
+            files.remove(path)
+        if files:
+            raise ValueError(f'Unexpected files in {WEB.name}/prod')
+
+
+def android_build(signed):
+    prepare_web()
+    if (STAGE / 'mobile.tgz').is_file():
+        command('npm', 'cache', 'add', STAGE / 'mobile.tgz')
+    install(MOBILE)
+    with android_inputs(signed):
+        command('npm', 'run', 'android', '--', 'testProdDebugUnitTest', 'assembleProdRelease', cwd=MOBILE)
+    suffix = '' if signed else '-unsigned'
+    apk = MOBILE / f'android/app/build/outputs/apk/prod/release/app-prod-release{suffix}.apk'
+    flags = [] if signed else ['--unsigned']
+    command('npm', 'run', 'verify:apk', '--', *flags, apk, cwd=MOBILE)
+    return apk
+
+
+def publish_unsigned_apk():
+    from project import publish_maven_file, required
+    manifest = json.loads((OUTPUT / 'frontend-packages.json').read_text())
+    version = manifest['version']
+    if (not re.fullmatch(r'\d+\.\d+\.\d+', version) or required('GITHUB_REF') != 'refs/tags/v' + version
+            or manifest['revision'] != required('FRONTEND_REVISION')):
+        raise ValueError('Unexpected frontend release tag or revision')
+    entry, = [item for item in manifest['packages'] if item['target'] == 'android']
+    apk = OUTPUT / f'frontend-{version}-android-unsigned.apk'
+    if apk.is_symlink():
+        raise ValueError('Unexpected APK symlink')
+    payload = apk.read_bytes()
+    if (entry['file'] != apk.name or entry['revision'] != manifest['revision']
+            or entry['version'] != version or entry['sha256'] != sha256(payload).hexdigest()):
+        raise ValueError('Expected the verified unsigned APK')
+    repository = required('GITHUB_REPOSITORY')
+    artifact = repository.split('/')[-1].lower() + '-android-unsigned'
+    if not re.fullmatch(r'[a-z0-9_.-]+', artifact):
+        raise ValueError('Unexpected artifact name')
+    prefix = f'com/raxim/myscoutee/{artifact}/{version}/{artifact}-{version}'
+    pom = f"""<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.raxim.myscoutee</groupId>
+  <artifactId>{artifact}</artifactId>
+  <version>{version}</version>
+  <packaging>apk</packaging>
+</project>
+"""
+    for suffix, data in [('.apk', payload), ('.pom', pom.encode())]:
+        publish_maven_file(repository, required('GITHUB_ACTOR'), prefix + suffix, data)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('stage', choices=['build', 'web', 'android', 'collect', 'publish-unsigned-apk'])
+    parser.add_argument('--publish', action='store_true', help='Require stable dependencies and a matching release version')
+    args = parser.parse_args()
+    if args.stage == 'publish-unsigned-apk':
+        publish_unsigned_apk()
+        return
+    version = os.environ.get('MYSCOUTEE_VERSION') or json.loads((WEB / 'package.json').read_text())['version']
+    if not re.fullmatch(r'\d+\.\d+\.\d+', version):
+        raise ValueError('Expected a numeric frontend version')
+    enabled = flag('FRONTEND_ANDROID', 'true')
+    signed = enabled and flag('ANDROID_SIGN', 'false')
+    os.environ['ANDROID_SIGN'] = 'true' if signed else 'false'
+    revision = command('git', 'rev-parse', 'HEAD', capture=True).strip()
+    os.environ.update(MYSCOUTEE_VERSION=version, SOURCE_DATE_EPOCH=command(
+        'git', 'show', '-s', '--format=%ct', 'HEAD', capture=True).strip())
+    targets = {'web': f'frontend-{version}-web.tar.gz'}
+    if enabled:
+        suffix = '' if signed else '-unsigned'
+        targets['android'] = f'frontend-{version}-android{suffix}.apk'
+    if args.stage == 'build':
+        web(version, enabled, args.publish)
+        return
+    if args.stage in targets:
+        out = ROOT / 'build/packages' / args.stage
+        out.mkdir(exist_ok=True, parents=True)
+        source = STAGE / 'web.tar.gz' if args.stage == 'web' else android_build(signed)
+        name = targets[args.stage]
+        shutil.copyfile(source, out / name)
+        record = dict(revision=revision, version=version, target=args.stage, file=name,
+                      sha256=sha256(source.read_bytes()).hexdigest(),
+                      web=sha256((STAGE / 'web.tar.gz').read_bytes()).hexdigest())
+        (out / 'package.json').write_text(json.dumps(record, indent=2) + '\n')
+        return
+    if args.stage != 'collect':
+        parser.error('Android was disabled')
+    records = []
+    for target in targets:
+        out = ROOT / 'build/packages' / target
+        entry = json.loads((out / 'package.json').read_text())
+        file = out / targets[target]
+        if (entry['target'] != target or entry['revision'] != revision or entry['version'] != version
+                or entry['file'] != file.name or file.is_symlink() or entry['sha256'] != sha256(file.read_bytes()).hexdigest()
+                or entry['web'] != (records[0] if records else entry)['sha256']):
+            raise ValueError('Frontend versions, revisions, web payloads or hashes differ')
+        records.append(entry)
+    OUTPUT.mkdir(exist_ok=True, parents=True)
+    if set(OUTPUT.iterdir()) - {OUTPUT / p['file'] for p in records} - {OUTPUT / 'frontend-packages.json'}:
+        raise ValueError('Use a clean distribution directory for another version or target selection')
+    for item in records:
+        shutil.copyfile(ROOT / 'build/packages' / item['target'] / item['file'], OUTPUT / item['file'])
+    (OUTPUT / 'frontend-packages.json').write_text(json.dumps(
+        dict(version=version, revision=revision, packages=records), indent=2) + '\n')
+
+
+if __name__ == '__main__':
+    main()
