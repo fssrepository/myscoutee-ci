@@ -115,3 +115,26 @@ host. The API reads this directory through its existing read-only mount. For a
 mobile-only release, reuse the active signed image inventory. The installer skips
 an already healthy image and the running API picks up the new values within
 five seconds of mobile traffic. The deployment receipt lists the requested builds.
+
+## Tagged product releases from 1.6.0
+
+The active owner workflows run separately from the laboratory scheduler.
+The frontend tag builds Angular once, packages the web archive and Android
+APK from that build, and publishes both in the frontend repository. The Go
+server tag runs the unit tests and publishes the Linux executable and its
+checksum in the server repository. Each owner uses its own GitHub token.
+The frontend receives its Firebase client configuration as the Actions
+secret `ANDROID_GOOGLE_SERVICES_BASE64`. Keep Android signing disabled.
+
+Qualify the candidate on VMware first. From each standalone checkout,
+`bash ../myscoutee-ci/scripts/owner-release.sh OWNER/REPO VERSION COMMIT push`
+pushes a lightweight tag and waits for that exact run. The GitLab release
+adapter uses the same command in wait mode after it pushes a GitHub tag.
+A failed run stops propagation to dependent projects.
+
+The application's `partial.yml` workflow consumes matching published inputs
+from the projects listed in `config/ci/project.json`. While a gitlink exists,
+the owner tag must also match it. The Template packages its own frontend
+and compiles its embedded server using the same Go build script. Wait for
+its frontend release before running the image workflow. No external
+server or frontend tag is needed for the Template.

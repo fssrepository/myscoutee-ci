@@ -15,8 +15,6 @@ on:
         required: false
       ANDROID_GOOGLE_SERVICES_BASE64:
         required: false
-      FRONTEND_RELEASE_TOKEN:
-        required: false
 
 permissions:
   contents: read
@@ -52,7 +50,6 @@ jobs:
         name: Resolve only the pinned frontend
         run: |
           set -euo pipefail
-          if [[ -f .gitmodules ]]; then git submodule update --init -- frontend; fi
           if [[ -d angular ]]; then app=.; else app=frontend; fi
           [[ "$FRONTEND_FRAMEWORK" == angular || "$FRONTEND_FRAMEWORK" == react ]]
           test -f "$app/$FRONTEND_FRAMEWORK/package.json" || { echo "Missing $app/$FRONTEND_FRAMEWORK/package.json" >&2; exit 1; }
@@ -74,6 +71,7 @@ jobs:
           flags=()
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_EVENT_NAME" == push ]]; then
             [[ "$GITHUB_REF_NAME" == "v$MYSCOUTEE_VERSION" ]]
+            test "$(git -C "$APP" rev-parse HEAD)" = "$GITHUB_SHA"
             flags+=(--publish)
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
@@ -169,14 +167,6 @@ jobs:
         with:
           name: frontend-${{ needs.build.outputs.version }}
           path: build/distribution
-      - name: Check release access before publishing any package
-        if: github.repository == 'fssrepository/myscoutee-backend'
-        env:
-          GH_TOKEN: ${{ secrets.FRONTEND_RELEASE_TOKEN }}
-        run: |
-          set -euo pipefail
-          : "${GH_TOKEN:?Set FRONTEND_RELEASE_TOKEN to publish to the pinned frontend repository}"
-          gh api repos/fssrepository/myscoutee-frontend --jq '.permissions.push' | grep -qx true
       - name: Store the unsigned APK in the calling repository's GitHub Packages registry
         if: inputs.android && env.ANDROID_SIGN == 'false'
         env:
@@ -185,15 +175,13 @@ jobs:
         run: python3 .lab/library/scripts/frontend.py publish-unsigned-apk
       - name: Publish web and Android together from the verified distribution
         env:
-          GH_TOKEN: ${{ github.repository != 'fssrepository/myscoutee-backend' && github.token || secrets.FRONTEND_RELEASE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           REVISION: ${{ needs.build.outputs.revision }}
         run: |
           set -euo pipefail
-          owner=$GITHUB_REPOSITORY
-          if [[ "$owner" == fssrepository/myscoutee-backend ]]; then owner=fssrepository/myscoutee-frontend; fi
-          if gh release view "$GITHUB_REF_NAME" -R "$owner" >/dev/null 2>&1; then
-            test "$(gh api "repos/$owner/commits/$GITHUB_REF_NAME" --jq .sha)" = "$REVISION"
-            gh release upload "$GITHUB_REF_NAME" -R "$owner" build/distribution/*
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$REVISION"
+          if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" build/distribution/*
           else
-            gh release create "$GITHUB_REF_NAME" -R "$owner" --target "$REVISION" --title "$GITHUB_REF_NAME" --notes "" build/distribution/*
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes "" build/distribution/*
           fi

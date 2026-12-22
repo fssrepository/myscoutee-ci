@@ -713,7 +713,9 @@ class Project:
 
     def publish_npm_archive(self,archive,package,version):
         registry=required('LAB_NPM_REGISTRY')
-        self.cmd('npm','publish',archive,'--registry',registry,'--ignore-scripts')
+        tag = version.partition('-')[2]
+        flags = ['--tag', tag] if tag in ('angular', 'react', 'mobile', 'nodejs') else []
+        self.cmd('npm','publish',archive,'--registry',registry,'--ignore-scripts',*flags)
         actual=self.cmd('npm','view',package+'@'+version,'dist.integrity','--registry',registry,capture=True)
         expected='sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
         if actual!=expected: raise ValueError('Published npm bytes differ from tested tarball')
@@ -799,6 +801,11 @@ class Project:
         revision=self.cmd('git','rev-parse','HEAD',capture=True)
         self.push_tag(tag)
         self.push_github_tag(repository,tag)
+        # Owner workflows publish web/APK and Go assets. Do not notify consumers
+        # while the release tag exists but its packages are still being built.
+        if self.name in ('myscoutee-frontend', 'myscoutee-server', 'myscoutee-template') and (
+                self.root/'.github/workflows'/('server.yml' if self.name=='myscoutee-server' else 'frontend.yml')).is_file():
+            self.cmd('bash',Path(__file__).with_name('owner-release.sh'),repository,self.release['version'],revision)
         links=[]
         for path in sorted(self.dist.rglob('*')):
             if not path.is_file(): continue

@@ -51,6 +51,12 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: fssrepository/myscoutee-ci
+          ref: ${{ job.workflow_sha }}
+          path: .lab/library
+          persist-credentials: false
       - name: Verify release contents and check out the tagged source
         run: |
           set -euo pipefail
@@ -80,19 +86,43 @@ jobs:
         run: |
           set -euo pipefail
           npm --prefix config/packaging ci --ignore-scripts --no-audit --no-fund
+          if [[ ! -f server/.env && -f server/.env.example ]]; then cp server/.env.example server/.env; fi
           source "$PACKAGING/release/lib/release-config.sh"
           language="$(release_backend_language "$PWD/server")"
           echo "SERVER_LANGUAGE=$language" >> "$GITHUB_ENV"
-          release_server_build_context "$PWD/server" "https://github.com/fssrepository/myscoutee-base.git" "$language"
+          echo "EMBEDDED_SERVER=$(jq -r '(.server == null)' config/ci/project.json)" >> "$GITHUB_ENV"
+          if [[ "$language" != go ]] || ! jq -e .server config/ci/project.json >/dev/null; then
+            release_server_build_context "$PWD/server" "https://github.com/fssrepository/myscoutee-base.git" "$language"
+          fi
           front="$(release_frontend_directory "$PWD")"
           test "$(jq -er .version "$front/package.json")" = "$MYSCOUTEE_VERSION"
           echo "FRONTEND=$front" >> "$GITHUB_ENV"
-          npm --prefix "$front" ci --no-audit --no-fund
+          if ! jq -e .frontend config/ci/project.json >/dev/null; then
+            npm --prefix "$front" ci --no-audit --no-fund
+          fi
+      - name: Verify and stage published release inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .lab/library/scripts/release_inputs.py "$MYSCOUTEE_VERSION" "$GITHUB_REPOSITORY" "$FRONTEND" "$SERVER_LANGUAGE"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        if: env.SERVER_LANGUAGE == 'go' && env.EMBEDDED_SERVER == 'true'
+        with:
+          go-version: '1.26.2'
+          cache-dependency-path: server/app/go/go.sum
       - name: Build production assets and run application tests
         env:
           GITHUB_TOKEN: ${{ github.token }}
           BUILD_IMAGES: 'false'
+          BUILD_FRONTEND: 'false'
         run: |
+          set -euo pipefail
+          if [[ "$SERVER_LANGUAGE" == go ]]; then
+            if [[ "$EMBEDDED_SERVER" == true ]]; then
+              bash .lab/library/scripts/go-server.sh server/app/go ../myscoutee-base/server/go
+            fi
+            test -x server/app/go/build/libs/server
+            export BUILD_BACKEND=false
+          fi
           npm --prefix config/packaging run release -- build-production
           if [[ "$SERVER_LANGUAGE" == java ]]; then (cd server/app/java && ./gradlew :standardTest); fi
           npm --prefix config/packaging run client-tools
@@ -100,7 +130,6 @@ jobs:
         run: |
           set -euo pipefail
           test -s "$FRONTEND/prod/app-version.json"
-          test "$(jq -r .gitSha "$FRONTEND/prod/app-version.json")" = "$(git -C "$FRONTEND" rev-parse --short=12 HEAD)"
           cp "$FRONTEND/prod/app-version.json" "$MYSCOUTEE_DIST_DIR/"
           test ! -e server/.env.secrets && touch server/.env.secrets
           MYSCOUTEE_PACKAGING_PROJECT_ROOT="$PWD" python3 "$PACKAGING/release/build/render-nginx-routes.py"
