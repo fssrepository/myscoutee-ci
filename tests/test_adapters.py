@@ -470,13 +470,21 @@ class CandidateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'manual package:deb'): candidate.sign_deb()
             deb.assert_not_called(); command.assert_not_called()
 
-    def test_automatic_application_package_never_builds_deb(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
-            'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-backend'},clear=True):
-            candidate=Project(); candidate.release={'version':'2.0.0','delivery':'deb'}
-            with patch.object(candidate,'snapshot'), patch.object(candidate,'record_artifacts'), patch.object(candidate,'deb') as deb, patch.object(candidate,'packaging_command') as command:
-                candidate.package()
-            command.assert_called_once_with('client-tools'); deb.assert_not_called()
+    def test_application_packages_the_full_base_and_keeps_patches_partial(self):
+        for name in ('myscoutee-backend','myscoutee-template'):
+            for version,delivery in [('2.0.0','deb'),('1.6.0','deb'),('1.6.1','partial')]:
+                with self.subTest(project=name,version=version), tempfile.TemporaryDirectory() as directory, patch.dict(
+                        os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name},clear=True):
+                    candidate=Project()
+                    candidate.release={'version':version,'delivery':delivery}
+                    with patch.object(candidate,'snapshot'), patch.object(candidate,'deb') as deb, patch.object(candidate,'packaging_command') as command:
+                        candidate.package()
+                    if delivery=='deb':
+                        deb.assert_called_once_with()
+                        command.assert_not_called()
+                    else:
+                        command.assert_called_once_with('client-tools')
+                        deb.assert_not_called()
 
     @unittest.skipUnless(shutil.which('git'), 'Git archive integration runs on the native group runner')
     def test_source_archive_contains_candidate_version_not_old_head(self):
@@ -586,11 +594,11 @@ class NetcupDeploymentTests(unittest.TestCase):
                                  'LAB_TARGET':'netcup', 'LAB_PARTIAL_SERVICES':'nginx',
                                  'GITHUB_REPOSITORY_OWNER':'example','CI_PIPELINE_ID':'12'},clear=True):
                 project=Project()
-                project.release={'version':'1.5.1','delivery':'partial'}
+                project.release={'version':'1.6.1','delivery':'partial'}
                 project.plan_file.write_text(json.dumps(project.release))
                 with self.assertRaisesRegex(ValueError,'Publish this candidate'):
                     project.deploy()
-                (project.state/'published.json').write_text(json.dumps({'version':'1.5.1'}))
+                (project.state/'published.json').write_text(json.dumps({'version':'1.6.1'}))
                 package='myscoutee' if name=='myscoutee-backend' else name
                 config=project.root/'config/packaging'
                 config.mkdir(parents=True)
@@ -598,6 +606,10 @@ class NetcupDeploymentTests(unittest.TestCase):
                         'clientTools':{'services':[{'name':'nginx','imageService':'web'}]},
                         'images':[{'service':'web','repository':package+'-nginx','tagSuffix':'prod'}]}
                 (config/'release-project.json').write_text(json.dumps(policy))
+                lib=project.packaging/'release/lib'
+                lib.mkdir(parents=True)
+                (lib/'release-config.sh').write_text('release_backend_language() { echo go; }\n')
+                (lib/'release-project.sh').write_text('release_project_suffix() { printf -- "-%s" "$RELEASE_PROJECT_LANGUAGE"; }\n')
                 tools=project.packaging/'client-tools'
                 tools.mkdir(parents=True)
                 (tools/'remote-transport.sh').write_text("""
@@ -607,7 +619,9 @@ remote_transport_scp() { echo "scp $*" >> calls; }
 remote_transport_run() { echo "run $*" >> calls; }
 remote_transport_run_root() {
   echo "root $*" >> calls
-  if [[ "$1" == dpkg-query ]]; then echo "${STATUS:-installed}"; fi
+  if [[ "$1" == dpkg-query ]]; then
+    if [[ "$3" == '-f=${Version}' ]]; then echo "${INSTALLED:-1.6.0-go}"; else echo "${STATUS:-installed}"; fi
+  fi
 }
 """)
                 install=project.state/'install.env'
@@ -620,15 +634,16 @@ remote_transport_run_root() {
                 os.environ.update(LAB_INSTALL_CONFIG=str(install),LAB_SIGNING_KEY=str(private),
                     LAB_TRUSTED_PUBLIC_KEY=str(public),
                     LAB_TRUSTED_KEY_FINGERPRINT='sha256:'+hashlib.sha256(der).hexdigest())
-                (project.dist/(package+'-client-tools_1.5.1.tar.gz')).write_bytes(b'tools')
+                (project.dist/(package+'-client-tools_1.6.1.tar.gz')).write_bytes(b'tools')
+                (project.dist/'partial-data.tar.gz').write_bytes(b'migration data')
                 source='ghcr.io/example/'+package+'-nginx'
                 pinned=source+'@sha256:'+'f'*64
-                item={'service':'web','reference':source+':1.5.1-prod','digest':pinned}
+                item={'service':'web','reference':source+':1.6.1-prod','digest':pinned}
                 inventory=project.dist/'published-images.json'
                 calls=project.root/'calls'
                 for ref in (source+':latest',pinned.replace('example/','elsewhere/'),pinned):
                     item['digest']=ref
-                    inventory.write_text(json.dumps({'version':'1.5.1','images':[item]}))
+                    inventory.write_text(json.dumps({'version':'1.6.1','images':[item]}))
                     project.seal_partial()
                     if ref!=pinned:
                         with self.assertRaises(subprocess.CalledProcessError):project.deploy()
@@ -638,6 +653,13 @@ remote_transport_run_root() {
                     with self.assertRaises(subprocess.CalledProcessError):project.deploy()
                     self.assertNotIn('backup-production.sh',calls.read_text())
                 calls.unlink()
+                for installed in ('1.5.0','1.6.0-java','1.6.0','1.7.0-go'):
+                    with patch.dict(os.environ,{'INSTALLED':installed,'LAB_PARTIAL_DATA':'true'}):
+                        with self.assertRaises(subprocess.CalledProcessError):project.deploy()
+                        self.assertNotIn('backup-production.sh',calls.read_text())
+                        self.assertNotIn('stop ',calls.read_text())
+                        self.assertNotIn('scp ',calls.read_text())
+                    calls.unlink()
                 project.deploy()
                 self.assertIn('install-temporary-image.sh install nginx '+pinned,calls.read_text())
                 self.assertNotIn('partial-images.tar',calls.read_text())

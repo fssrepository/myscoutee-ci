@@ -34,7 +34,7 @@ fixture pins are versioned; per-installation secrets are file inputs.
 | `LAB_INSTALL_CONFIG` | Project/target, protected FILE | Existing install transport's private host/SSH configuration |
 | `LAB_TRUSTED_PUBLIC_KEY` | Project/target, FILE | Independently provisioned verification key |
 | `LAB_TRUSTED_KEY_FINGERPRINT` | Project/target | Expected DER public-key SHA256, prefixed `sha256:` |
-| `LAB_DEPLOY_FORMAT` | Project/target | `deb` or `partial`; overrides candidate release default |
+| `LAB_DEPLOY_FORMAT` | Project/target | `deb` for full installations, `partial` for patch releases only |
 | `LAB_PARTIAL_SERVICES` | Project/target | Comma-separated service names from its client-tools policy |
 | `LAB_MOBILE_BUILDS` | Optional per deployment | Published channel builds for partial Netcup API deployments, for example `apk=2,play=3`. Omit to keep existing values. |
 | `LAB_PARTIAL_DATA` | Project/pipeline | Opt-in native migration payload packaging/application |
@@ -110,9 +110,8 @@ The frontend job builds the production and Pages archives. The application
 builder embeds that frontend in its nginx image, alongside the other product
 images, and stages those images in the local GitLab registry. The application's
 manual release publishes the same images to GHCR and its artifacts to its own
-GitHub release. `package:deb` is optional and manual; it packages that existing
-build with the candidate's `MYSCOUTEE_VERSION`, without another version bump or
-recompilation. UI build metadata, image labels and Debian metadata use this same
+GitHub release. Every `x.y.0` build includes the DEB. For a patch, the manual
+`package:deb` job can package the existing build with its candidate version. UI build metadata, image labels and Debian metadata use this same
 candidate version. Publishing a frontend archive alone does not publish an
 application container or Debian package.
 

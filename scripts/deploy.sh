@@ -44,6 +44,8 @@ else
     variant="$(release_project_suffix "$version")"
   fi
   if [[ "$delivery" == partial ]]; then
+    base="$(python3 "$scripts/version.py" "$version")"
+    [[ "$version" != "$base" ]] || { echo 'An x.y.0 release requires a full DEB.' >&2; exit 1; }
     # Partial rollout retains the installed Debian version. Verify the sealed
     # candidate before sending it to the authenticated target.
     actual="sha256:$(openssl pkey -pubin -in "$LAB_TRUSTED_PUBLIC_KEY" -outform DER | sha256sum | cut -d ' ' -f1)"
@@ -86,10 +88,15 @@ else
   printf '\nRELEASE_PUBLIC_KEY_PATH=%q\nRELEASE_PUBLIC_KEY_FINGERPRINT=%q\nALLOW_UNSIGNED_LOCAL_PACKAGE=false\n' \
     "$LAB_TRUSTED_PUBLIC_KEY" "$LAB_TRUSTED_KEY_FINGERPRINT" >> "$config"
   source "$config"
-  if [[ "$target" == netcup && "$delivery" == partial ]]; then
+  if [[ "$delivery" == partial ]]; then
     [[ "$(remote_transport_run_root dpkg-query -W '-f=${db:Status-Status}' "$package")" == installed ]] || {
-      echo "Install the signed $package DEB before a partial Netcup deployment." >&2; exit 1;
+      echo "Install the signed $package DEB before a partial deployment." >&2; exit 1;
     }
+    installed="$(remote_transport_run_root dpkg-query -W '-f=${Version}' "$package")"
+    if [[ "$installed" != "$base$variant" ]]; then
+      echo "Partial $version requires $package $base$variant. Installed version is $installed." >&2
+      exit 1
+    fi
   fi
   if [[ "${LAB_PREPARE_HOST:-false}" == true ]]; then
     remote_transport_scp "$packaging/client-tools/prepare-debian13-minimal.sh" /tmp/myscoutee-prepare-host.sh
@@ -99,7 +106,7 @@ else
     remote_transport_run_root env MYSCOUTEE_BACKUP_REQUIRE_COMPLETE=true \
       "/opt/$package/packaging/scripts/backup-production.sh"
   elif [[ "$delivery" != deb ]]; then
-    echo 'A fresh host requires a major/full DEB installation before partial updates.' >&2
+    echo 'A fresh host requires a full DEB installation before partial updates.' >&2
     exit 1
   fi
   if [[ "$delivery" == deb ]]; then

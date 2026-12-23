@@ -94,7 +94,7 @@ def main():
                     stream.write('heavy='+str(spec['type'] in MANUAL_BUILD_TYPES).lower()+'\ncandidate='+candidate+'\n')
             summary=os.environ.get('GITHUB_STEP_SUMMARY')
             if summary:
-                with open(summary,'a') as stream: stream.write('Candidate: `'+candidate+'`. DEB packaging and publication require workflow dispatch.\n')
+                with open(summary,'a') as stream: stream.write('Candidate: `'+candidate+'`. Application x.y.0 builds include the DEB. Publication requires workflow dispatch.\n')
             return
         context=json.loads(state.read_text())
         if context['repository']!=repository or context['candidate']!=candidate or context['library']!=library:

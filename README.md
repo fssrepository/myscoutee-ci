@@ -93,7 +93,7 @@ flowchart TD
   build -. optional manual .-> test[Tests]
   build --> publish[Manual release / publish to GitHub and GHCR]
   publish --> consumers[Trigger dependent projects]
-  build --> deb[Optional manual full DEB]
+  build --> deb[Full DEB for x.y.0, optional for patches]
   build --> kvmBuild[Optional manual KVM images]
   build --> deploy[Manual VMware / monolith / Netcup]
   kvmBuild --> kvm[Manual KVM deploy]
@@ -105,9 +105,10 @@ the native runner Docker daemon. Candidate copies are not uploaded to registries
 The manual release publishes versioned files and images to GitLab and GitHub/GHCR. Normal builds (including
 backend/frontend) run automatically. Tests are optional
 manual jobs and do not block packaging; not running them is not a test pass.
-Application `package:deb` and `package:kvm` remain manual. The admin client
-recipe builds a DEB directly, so its `build` is also manual. Release/deploy
-never create a missing DEB implicitly: run `package:deb` first.
+The application build packages a full DEB for each `x.y.0` candidate.
+Use the manual `package:deb` job to request a full installer for a patch.
+The admin client build and `package:kvm` remain manual. Release and deployment
+require the selected package to exist before signing.
 
 The KVM job keeps the product's domain-group images separate. Its native
 `assembly-images` action compares actual Gradle/build inputs and reuses unchanged
@@ -130,10 +131,11 @@ without publishing the artifacts again. The merge retains concurrent master
 changes and removes the release branches after success. Already-built release
 commits and their merge messages use `[skip ci]` to avoid another candidate build.
 
-Application major releases normally deliver a signed full DEB; minor/patch use
-partial updates. `LAB_DEPLOY_FORMAT=deb` permits full installation from any
-candidate without a release. A partial update cannot replace embedded client-tools
-or other immutable DEB contents; choose full DEB when those change.
+Application major and minor releases deliver full Debian packages. Patch
+releases default to partial updates. For example, `1.6.0` builds the DEB and
+`1.6.1` on Go requires `1.6.0-go` on the target. The deployment checks this
+before stopping the API or migrating data. Use `LAB_DEPLOY_FORMAT=deb`
+to install a complete patch package when embedded files must change.
 
 For a Netcup image update, run `release` and then `deploy:netcup` for the
 same candidate. Set `LAB_PARTIAL_SERVICES` to the selected Compose services,
@@ -146,8 +148,8 @@ check restores that service's previous image. Run `verify:netcup` to check
 the public site. A fresh host needs a full DEB deployment first.
 
 **VMware without release:** let the automatic `build` store the candidate,
-then press `deploy:vmware`. For a full DEB, first press `package:deb`; deployment
-signs that existing package and does not build it implicitly. Partial
+then press `deploy:vmware`. To install a patch as a full DEB, first press
+`package:deb`. Deployment signs the existing package. Partial
 deploy exports the existing named images and invokes the product's `install-local` flow
 after loading them on the target. The transferred image archive is removed from the target after loading; rollback images and data
 remain managed by the product installer. No GHCR publication is required.

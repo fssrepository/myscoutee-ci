@@ -1,4 +1,4 @@
-name: Build and publish the web and API partial update
+name: Publish a full Debian release or a patch
 
 on:
   workflow_call:
@@ -22,6 +22,9 @@ jobs:
     if: github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
+      delivery: ${{ steps.source.outputs.delivery }}
     environment: ghcr-publish
     concurrency:
       group: partial-${{ github.repository }}
@@ -43,6 +46,7 @@ jobs:
           path: .lab/library
           persist-credentials: false
       - name: Verify release contents and check out the tagged source
+        id: source
         run: |
           set -euo pipefail
           [[ "$MYSCOUTEE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -55,8 +59,17 @@ jobs:
           git diff --exit-code --quiet "$revision" "$GITHUB_SHA" -- . ':!.github/workflows/partial.yml'
           git checkout --detach "$revision"
           test "$(git ls-remote origin "$tag" | cut -f1)" = "$revision"
-          echo "MYSCOUTEE_DIST_DIR=$RUNNER_TEMP/partial" >> "$GITHUB_ENV"
-          echo "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS=$(jq -er .variables.MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS config/ci/project.json)" >> "$GITHUB_ENV"
+          base="$(python3 .lab/library/scripts/version.py "$MYSCOUTEE_VERSION")"
+          delivery=partial
+          if [[ "$MYSCOUTEE_VERSION" == "$base" ]]; then
+            delivery=deb
+            echo "LAB_PARTIAL_SERVICES=server,nginx" >> "$GITHUB_ENV"
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "delivery=$delivery" >> "$GITHUB_OUTPUT"
+          echo "DELIVERY=$delivery" >> "$GITHUB_ENV"
+          echo "MYSCOUTEE_DIST_DIR=$PWD/.lab/dist" >> "$GITHUB_ENV"
+          echo "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS=$base" >> "$GITHUB_ENV"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
@@ -102,7 +115,10 @@ jobs:
           set -euo pipefail
           local_services="$LAB_PARTIAL_SERVICES"
           args=()
-          if [[ "$SERVER_LANGUAGE" == go && "$EMBEDDED_SERVER" == false ]]; then
+          if [[ "$DELIVERY" == deb ]]; then
+            # The package audit compares the executable and web assets against both owners.
+            local_services=
+          elif [[ "$SERVER_LANGUAGE" == go && "$EMBEDDED_SERVER" == false ]]; then
             args=(--server-image "$RUNNER_TEMP/owner-images.json")
             local_services="${local_services#server}"
             local_services="${local_services#,}"
@@ -138,7 +154,7 @@ jobs:
       - name: Build production assets and run application tests
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          BUILD_IMAGES: 'false'
+          BUILD_IMAGES: ${{ env.DELIVERY == 'deb' && 'true' || 'false' }}
           BUILD_FRONTEND: 'false'
         run: |
           set -euo pipefail
@@ -149,14 +165,39 @@ jobs:
             fi
             export BUILD_BACKEND=false
           fi
+          test ! -e server/.env.secrets
+          touch server/.env.secrets
           npm --prefix config/packaging run release -- build-production
           if [[ "$SERVER_LANGUAGE" == java ]]; then (cd server/app/java && ./gradlew :standardTest); fi
-          npm --prefix config/packaging run client-tools
+          if [[ "$DELIVERY" == partial ]]; then npm --prefix config/packaging run client-tools; fi
+      - name: Bundle the full application using the GitLab packaging adapter
+        if: env.DELIVERY == 'deb'
+        run: |
+          set -euo pipefail
+          export CI_PROJECT_NAME="${GITHUB_REPOSITORY##*/}"
+          jq -n --arg version "$MYSCOUTEE_VERSION" '{version:$version,delivery:"deb"}' > .lab/plan.json
+          PYTHONPATH=.lab/library/scripts python3 - <<'PY'
+          from project import Project
+          project = Project()
+          project.capture_application_images()
+          project.record_artifacts()
+          project.deb()
+          PY
+          cd "$MYSCOUTEE_DIST_DIR"
+          sha256sum --check --strict *.deb.sha256
+      - uses: actions/upload-artifact@v4
+        if: env.DELIVERY == 'deb'
+        with:
+          name: deb-${{ inputs.version }}
+          path: |
+            ${{ env.MYSCOUTEE_DIST_DIR }}/*.deb
+            ${{ env.MYSCOUTEE_DIST_DIR }}/*.deb.sha256
+          if-no-files-found: error
+          retention-days: 14
       - name: Build the selected images
         if: env.LOCAL_SERVICES != ''
         run: |
           set -euo pipefail
-          test ! -e server/.env.secrets && touch server/.env.secrets
           if [[ "$LAB_PARTIAL_SERVICES" == server,nginx || "$LAB_PARTIAL_SERVICES" == server,nginx,minio ]]; then
             test -s "$FRONTEND/prod/app-version.json"
             cp "$FRONTEND/prod/app-version.json" "$MYSCOUTEE_DIST_DIR/"
@@ -190,6 +231,7 @@ jobs:
             config/packaging/release-project.json > "$scope/release-project.json"
           MYSCOUTEE_PACKAGING_PROJECT_ROOT="$RUNNER_TEMP/partial-policy" bash .lab/library/scripts/publish-images.sh
       - name: Assemble the verified partial inventory
+        if: env.DELIVERY == 'partial'
         run: |
           set -euo pipefail
           test "$(git ls-remote origin "refs/tags/v$MYSCOUTEE_VERSION" | cut -f1)" = "$(git rev-parse HEAD)"
@@ -205,8 +247,40 @@ jobs:
           jq -e --arg services "$LAB_PARTIAL_SERVICES" '(.images | map(.service) | sort) == ($services | split(",") | sort)' "$inventory"
           jq -r '.images[].digest' "$MYSCOUTEE_DIST_DIR/published-images.json" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
+        if: env.DELIVERY == 'partial'
         with:
           name: partial-${{ inputs.version }}
           path: ${{ env.MYSCOUTEE_DIST_DIR }}/
           if-no-files-found: error
           retention-days: 14
+
+  release-deb:
+    needs: publish
+    if: needs.publish.outputs.delivery == 'deb'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb-${{ inputs.version }}
+          path: dist
+      - name: Attach the verified DEB without replacing existing release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          REVISION: ${{ needs.publish.outputs.revision }}
+        run: |
+          set -euo pipefail
+          cd dist
+          tag="v$VERSION"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$REVISION"
+          files=(*.deb)
+          [[ ${#files[@]} == 1 && -f "${files[0]}" ]]
+          file="${files[0]}"
+          sha256sum --check --strict "$file.sha256"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" -R "$GITHUB_REPOSITORY" "$file" "$file.sha256"
+          else
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --title "$tag" --notes "" "$file" "$file.sha256"
+          fi

@@ -20,7 +20,7 @@ in `ci/projects.json` includes `netcup`.
 | Automatic `build` (build + local storage) | Candidate steps for all non-DEB recipes |
 | Manual admin-client `build` | `workflow_dispatch`, action `build`, existing candidate ID |
 | Optional tests | `workflow_dispatch`, action `test` |
-| Full DEB / KVM image assembly | Manual `deb` / `kvm` actions |
+| Full DEB / KVM image assembly | Automatic DEB on x.y.0, manual `deb` for patches and `kvm` for KVM images |
 | Manual release / publish | Manual `release`, then automatic downstream dispatch |
 | Consumer release dependency | `myscoutee-dependency-release` event with immutable input metadata |
 | VMware / KVM / monolith / Netcup deploy | Manual `deploy`, target selector; no release prerequisite |
@@ -76,17 +76,23 @@ only dispatch, not downstream pipeline success.
 References: [workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax),
 [repository events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#repository_dispatch).
 
-## Web and API partial releases
+## Tagged application releases
 
-The separate [partial release workflow](../../../.github/workflows/partial.yml)
+The [application release workflow](../../../.github/workflows/partial.yml)
 runs on a GitHub-hosted Linux runner. The backend and template each pin this
 workflow and invoke it manually from master. Enter the version without the
 leading v. The corresponding tag must point to the exact master commit.
 
-The job uses the product's locked packaging tools and frontend submodule. It
-runs the push routing tests, builds only server and nginx, and
-verifies the images by pulling them back from GHCR. The result includes
-published-images.json, app-version.json and the client tools archive.
+For `x.y.0`, the workflow uses the product's locked packaging tools, verifies
+the tagged web and server inputs, and bundles all managed images. The release
+job verifies the tag and checksum, then attaches the DEB and its SHA-256 file
+to the GitHub release. Existing assets are preserved. Installation still
+requires a signed release manifest from the trusted signing host.
+
+For a patch, the selected images and client tools follow the partial update
+flow. The server and application image labels use the same `x.y.0` base.
+Before any backup or migration, the deployment checks the installed package
+version and language variant. A Go patch such as `1.6.1` requires `1.6.0-go`.
 
 Set `GHCR_TOKEN` in the product repository's `ghcr-publish` environment.
 Restrict that environment to the master branch. Pass only this named secret

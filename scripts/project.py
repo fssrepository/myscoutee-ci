@@ -19,7 +19,7 @@ import urllib.request
 from catalog import read_catalog, consumers
 from frontend import framework
 from release_inputs import stage_inputs, external_owners
-from version import plan, VERSION, release_kind
+from version import plan, VERSION, release_kind, package_base
 import terraform_module
 
 
@@ -102,6 +102,8 @@ class Project:
         if self.release:
             os.environ['MYSCOUTEE_VERSION'] = self.release['version']
             os.environ['MYSCOUTEE_DIST_DIR'] = str(self.dist)
+            if self.kind == 'application':
+                os.environ['MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS'] = package_base(self.release['version'])
         if os.environ.get('LAB_NPMRC'):
             os.environ['NPM_CONFIG_USERCONFIG'] = os.environ['LAB_NPMRC']
         if os.environ.get('LAB_GRADLE_PROPERTIES'):
@@ -542,6 +544,11 @@ class Project:
             self.cmd('npm','pack','./dist' if self.kind=='angular-library' else '.',
                      '--ignore-scripts','--pack-destination',self.dist)
         elif self.kind=='application':
+            if self.release['delivery']=='deb':
+                # The full package recipe also builds the matching client tools.
+                self.record_artifacts()
+                self.deb()
+                return
             self.packaging_command('client-tools')
             if os.environ.get('LAB_PARTIAL_DATA')=='true':
                 self.packaging_command('release','--','package-partial-release-data',str(self.dist/'partial-data'))
@@ -632,7 +639,7 @@ class Project:
         policy=json.loads((self.root/'config/packaging/release-project.json').read_text())
         deb=self.dist/self.deb_name(policy['packageName'], self.server_suffix())
         if not deb.exists():
-            self.cmd('npm','--prefix','config/packaging','run','release','--','package-production',
+            self.cmd('npm','--prefix','config/packaging','run','release','--','build-debian-release',
                      env=dict(os.environ,BUILD_ARTIFACTS='false'))
         self.record_artifacts()
 
@@ -1019,7 +1026,9 @@ class Project:
     def deploy(self):
         if self.kind!='application': raise ValueError('This product has no application deployment')
         target=required('LAB_TARGET')
-        delivery=os.environ.get('LAB_DEPLOY_FORMAT',self.release['delivery'])
+        delivery=os.environ.get('LAB_DEPLOY_FORMAT') or self.release['delivery']
+        if delivery=='partial' and self.release['version']==package_base(self.release['version']):
+            raise ValueError('An x.y.0 application release requires a full DEB')
         remote_images=target=='netcup' and delivery=='partial'
         if remote_images:
             receipt=self.state/'published.json'

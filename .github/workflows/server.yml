@@ -59,6 +59,9 @@ jobs:
             version=1.6.0-qa.1
           fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-qa\.[0-9]+)?$ ]]
+          export MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS
+          MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS="$(python3 .lab/library/scripts/version.py "${version%%-*}")"
+          echo "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS=$MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS" >> "$GITHUB_ENV"
           echo "MYSCOUTEE_VERSION=$version" >> "$GITHUB_ENV"
           MYSCOUTEE_VERSION="$version" bash .lab/library/scripts/server-image.sh
       - uses: fssrepository/myscoutee-ci/.github/actions/ghcr@0f6ecd6dcd11a786691ba5305d6ef76d8d0c68b1
