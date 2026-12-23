@@ -182,7 +182,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           FRONTEND_REVISION: ${{ needs.build.outputs.revision }}
         run: python3 .lab/library/scripts/frontend.py publish-unsigned-apk
-      - name: Publish web and Android together from the verified distribution
+      - name: Publish web, APK and Android App Bundle together from the verified distribution
         env:
           GH_TOKEN: ${{ github.token }}
           REVISION: ${{ needs.build.outputs.revision }}

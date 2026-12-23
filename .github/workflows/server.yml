@@ -4,11 +4,18 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   server:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    concurrency:
+      group: server-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      PACKAGING: .lab/packaging
+      SERVER_LANGUAGE: go
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -37,18 +44,63 @@ jobs:
           go-version: '1.26.2'
           cache-dependency-path: go/go.sum
       - run: bash .lab/library/scripts/go-server.sh go .lab/base/server/go
-      - name: Publish the tested binary from this tag
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: fssrepository/myscoutee-packaging
+          ref: 74b11d9173566ec67e76c717b8b48119373c1c36 # v1.6.0
+          path: .lab/packaging
+          persist-credentials: false
+      - name: Build the owner image from the tested executable
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version=1.6.0-qa.1
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-qa\.[0-9]+)?$ ]]
+          echo "MYSCOUTEE_VERSION=$version" >> "$GITHUB_ENV"
+          MYSCOUTEE_VERSION="$version" bash .lab/library/scripts/server-image.sh
+      - uses: fssrepository/myscoutee-ci/.github/actions/ghcr@0f6ecd6dcd11a786691ba5305d6ef76d8d0c68b1
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+      - name: Publish the tested executable and image from this tag
         if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
+          GHCR_TOKEN: ${{ github.token }}
+          MYSCOUTEE_PACKAGING_PROJECT_ROOT: ${{ github.workspace }}
+          MYSCOUTEE_DIST_DIR: ${{ github.workspace }}/go/build/libs
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
-          cd go/build/libs
           file="server-${GITHUB_REF_NAME#v}-go-linux-amd64"
+          replace=false
+          if gh release view "$GITHUB_REF_NAME" >/dev/null; then
+            # A squashed history explicitly names the release revision it replaces.
+            # Ordinary retries and forward updates must share release ancestry.
+            gh release download "$GITHUB_REF_NAME" -p server-package.json -D previous
+            old="$(jq -er --arg name "$file" --arg version "${GITHUB_REF_NAME#v}" '
+              select(.file == $name and .version == $version) | .revision |
+              select(test("^[0-9a-f]{40}$"))' previous/server-package.json)"
+            replaces="$(git log -1 --format='%(trailers:key=Replaces-Release,valueonly)')"
+            if [[ "$replaces" != "$old" ]]; then
+              status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$old...$GITHUB_SHA" --jq .status)"
+              [[ "$status" == ahead || "$status" == identical ]]
+            fi
+            replace=true
+          fi
+          bash .lab/library/scripts/publish-images.sh
+          cd go/build/libs
           mv server "$file"
           jq -n --arg version "${GITHUB_REF_NAME#v}" --arg revision "$GITHUB_SHA" --arg file "$file" \
             --arg sha256 "$(sha256sum "$file" | cut -d' ' -f1)" \
             '{version:$version,revision:$revision,file:$file,sha256:$sha256}' > server-package.json
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes "" server-package.json "$file"
+          jq -e --arg rev "$GITHUB_SHA" '.revision = $rev' published-images.json > inventory.json
+          mv inventory.json published-images.json
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          if [[ "$replace" == true ]]; then
+            gh release upload "$GITHUB_REF_NAME" --clobber "$file" published-images.json server-package.json
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes "" server-package.json "$file" published-images.json
+          fi

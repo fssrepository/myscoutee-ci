@@ -8,6 +8,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from zipfile import ZipFile
 from unittest.mock import patch
 
 from scripts import frontend as app
@@ -63,27 +64,64 @@ class FrontendTests(unittest.TestCase):
             snapshot.assert_called_once_with(True)
             run.assert_any_call('npm', 'run', 'build:prod', cwd=react)
 
+    def android_outputs(self, signed=False, web=b'test'):
+        suffix = '' if signed else '-unsigned'
+        root = app.MOBILE / 'android/app/build/outputs'
+        apk = root / f'apk/prod/release/app-prod-release{suffix}.apk'
+        bundle = root / 'bundle/prodRelease/app-prod-release.aab'
+        for f in (apk, bundle):
+            f.parent.mkdir(parents=True, exist_ok=True)
+        with ZipFile(apk, 'w') as package:
+            package.writestr('assets/www/app-version.json', b'test')
+        with ZipFile(bundle, 'w') as archive:
+            for path in ('BundleConfig.pb', 'base/manifest/AndroidManifest.xml', 'base/dex/classes.dex'):
+                archive.writestr(path, b'fixture')
+            archive.writestr('base/assets/www/app-version.json', web)
+            if signed:
+                archive.writestr('META-INF/RELEASE.RSA', b'fixture')
+        return apk, bundle
+
+    def test_bundle_rejects_mismatched_web_or_signing_state(self):
+        with self.assertRaisesRegex(ValueError, 'payloads differ'):
+            app.verify_bundle(*self.android_outputs(web=b'stale'), False)
+        with self.assertRaisesRegex(ValueError, 'signing state'):
+            app.verify_bundle(*self.android_outputs(signed=True), False)
+
+    def test_bundle_rejects_private_build_inputs(self):
+        apk, bundle = self.android_outputs()
+        with ZipFile(bundle, 'a') as archive:
+            archive.writestr('base/root/google-services.json', b'fixture')
+        with self.assertRaisesRegex(ValueError, 'Private build input'):
+            app.verify_bundle(apk, bundle, False)
+
+    def test_collect_checks_bundle_hash(self):
+        self.android_outputs()
+        self.stage('web')
+        self.stage('android')
+        file, = (app.ROOT / 'build/packages/android').glob('*.aab')
+        file.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'hashes'):
+            self.stage('collect')
+
     def test_release_without_keys_and_signed_qualification(self):
         for signed, suffix in [(False, '-unsigned'), (True, '')]:
             if signed:
                 os.environ['ANDROID_SIGN'] = 'true'
-            apk = app.MOBILE / f'android/app/build/outputs/apk/prod/release/app-prod-release{suffix}.apk'
-            apk.parent.mkdir(exist_ok=True, parents=True)
-            apk.write_bytes(b'checked by npm')
+            apk, bundle = self.android_outputs(signed)
             self.stage('web', publish=not signed)
             run = self.stage('android', publish=not signed)
-            run.assert_any_call('npm', 'run', 'android', '--', 'testProdDebugUnitTest', 'assembleProdRelease', cwd=app.MOBILE)
+            run.assert_any_call('npm', 'run', 'android', '--', 'testProdDebugUnitTest', 'assembleProdRelease', 'bundleProdRelease', cwd=app.MOBILE)
             self.assertEqual('--unsigned' in run.call_args.args, not signed)
             self.assertEqual(run.call_args.args[-1], apk)
-            record = json.loads((app.ROOT / 'build/packages/android/package.json').read_text())
+            record, extra = json.loads((app.ROOT / 'build/packages/android/package.json').read_text())
+            self.assertEqual(extra['file'], f'frontend-1.6.0-android{suffix}.aab')
+            self.assertEqual(extra['web'], record['web'])
             self.assertEqual(record['file'], f'frontend-1.6.0-android{suffix}.apk')
         self.stage('collect', publish=False)
-        self.assertEqual(len(list(app.OUTPUT.iterdir())), 3)
+        self.assertEqual(len(list(app.OUTPUT.iterdir())), 4)
 
     def test_unsigned_registry_uses_the_tagged_bytes_and_checks_the_download(self):
-        apk = app.MOBILE / 'android/app/build/outputs/apk/prod/release/app-prod-release-unsigned.apk'
-        apk.parent.mkdir(parents=True)
-        apk.write_bytes(b'checked payload')
+        apk, bundle = self.android_outputs()
         self.stage('web')
         self.stage('android')
         self.stage('collect')

@@ -6,6 +6,9 @@ on:
       version:
         required: true
         type: string
+      services:
+        type: string
+        default: server,nginx
     secrets:
       GHCR_TOKEN:
         required: true
@@ -26,28 +29,9 @@ jobs:
     env:
       FRONTEND_FRAMEWORK: ${{ vars.FRONTEND_FRAMEWORK || 'angular' }}
       MYSCOUTEE_VERSION: ${{ inputs.version }}
+      LAB_PARTIAL_SERVICES: ${{ inputs.services }}
       PACKAGING: config/packaging/node_modules/@fssrepository/myscoutee-packaging
     steps:
-      - name: Check GHCR publishing credentials before the build
-        env:
-          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
-        shell: python
-        run: |
-          import http.client, json, os
-          token = os.environ.get("GHCR_TOKEN")
-          if not token:
-              raise SystemExit("Set GHCR_TOKEN in the product's ghcr-publish environment.")
-          github = http.client.HTTPSConnection("api.github.com", timeout=20)
-          github.request("GET", "/user", headers={"Authorization": "Bearer " + token, "User-Agent": "myscoutee-ci"})
-          response = github.getresponse()
-          if response.status != 200:
-              raise SystemExit(f"GitHub could not validate GHCR_TOKEN (HTTP {response.status}).")
-          if json.load(response)["login"].lower() != os.environ["GITHUB_REPOSITORY_OWNER"].lower():
-              raise SystemExit("GHCR_TOKEN belongs to a different package owner.")
-          scopes = response.getheader("X-OAuth-Scopes", "")
-          if "write:packages" not in {scope.strip() for scope in scopes.split(",")}:
-              raise SystemExit("GHCR_TOKEN needs the write:packages scope.")
-          print("GHCR_TOKEN verified for the package owner with write:packages.")
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           submodules: true
@@ -62,6 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$MYSCOUTEE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$LAB_PARTIAL_SERVICES" == server || "$LAB_PARTIAL_SERVICES" == server,nginx || "$LAB_PARTIAL_SERVICES" == server,nginx,minio ]]
           tag="refs/tags/v$MYSCOUTEE_VERSION"
           git fetch --no-tags --no-recurse-submodules --depth=1 origin "$tag"
           revision="$(git rev-parse FETCH_HEAD^{commit})"
@@ -100,6 +85,7 @@ jobs:
           front="$(release_frontend_directory "$PWD")"
           echo "MYSCOUTEE_FRONTEND_DIR=$front" >> "$GITHUB_ENV"
           echo "FRONTEND=$front" >> "$GITHUB_ENV"
+          if [[ "$LAB_PARTIAL_SERVICES" == server ]]; then exit 0; fi
           if ! jq -e .frontend config/ci/project.json >/dev/null; then
             test "$(jq -er .version "$front/package.json")" = "$MYSCOUTEE_VERSION"
           fi
@@ -112,7 +98,38 @@ jobs:
       - name: Verify and stage published release inputs
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .lab/library/scripts/release_inputs.py "$MYSCOUTEE_VERSION" "$GITHUB_REPOSITORY" "$FRONTEND" "$SERVER_LANGUAGE"
+        run: |
+          set -euo pipefail
+          local_services="$LAB_PARTIAL_SERVICES"
+          args=()
+          if [[ "$SERVER_LANGUAGE" == go && "$EMBEDDED_SERVER" == false ]]; then
+            args=(--server-image "$RUNNER_TEMP/owner-images.json")
+            local_services="${local_services#server}"
+            local_services="${local_services#,}"
+          fi
+          python3 .lab/library/scripts/release_inputs.py "$MYSCOUTEE_VERSION" "$GITHUB_REPOSITORY" "$FRONTEND" "$SERVER_LANGUAGE" --services "$LAB_PARTIAL_SERVICES" "${args[@]}"
+          echo "LOCAL_SERVICES=$local_services" >> "$GITHUB_ENV"
+      - name: Check GHCR publishing credentials before the build
+        if: env.LOCAL_SERVICES != ''
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        shell: python
+        run: |
+          import http.client, json, os
+          token = os.environ.get("GHCR_TOKEN")
+          if not token:
+              raise SystemExit("Set GHCR_TOKEN in the product's ghcr-publish environment.")
+          github = http.client.HTTPSConnection("api.github.com", timeout=20)
+          github.request("GET", "/user", headers={"Authorization": "Bearer " + token, "User-Agent": "myscoutee-ci"})
+          response = github.getresponse()
+          if response.status != 200:
+              raise SystemExit(f"GitHub could not validate GHCR_TOKEN (HTTP {response.status}).")
+          if json.load(response)["login"].lower() != os.environ["GITHUB_REPOSITORY_OWNER"].lower():
+              raise SystemExit("GHCR_TOKEN belongs to a different package owner.")
+          scopes = response.getheader("X-OAuth-Scopes", "")
+          if "write:packages" not in {scope.strip() for scope in scopes.split(",")}:
+              raise SystemExit("GHCR_TOKEN needs the write:packages scope.")
+          print("GHCR_TOKEN verified for the package owner with write:packages.")
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         if: env.SERVER_LANGUAGE == 'go' && env.EMBEDDED_SERVER == 'true'
         with:
@@ -128,29 +145,35 @@ jobs:
           if [[ "$SERVER_LANGUAGE" == go ]]; then
             if [[ "$EMBEDDED_SERVER" == true ]]; then
               bash .lab/library/scripts/go-server.sh server/app/go ../myscoutee-base/server/go
+              test -x server/app/go/build/libs/server
             fi
-            test -x server/app/go/build/libs/server
             export BUILD_BACKEND=false
           fi
           npm --prefix config/packaging run release -- build-production
           if [[ "$SERVER_LANGUAGE" == java ]]; then (cd server/app/java && ./gradlew :standardTest); fi
           npm --prefix config/packaging run client-tools
-      - name: Build only the API and frontend
+      - name: Build the selected images
+        if: env.LOCAL_SERVICES != ''
         run: |
           set -euo pipefail
-          test -s "$FRONTEND/prod/app-version.json"
-          cp "$FRONTEND/prod/app-version.json" "$MYSCOUTEE_DIST_DIR/"
           test ! -e server/.env.secrets && touch server/.env.secrets
-          if [[ "${CHECK_ROUTES:-}" == true ]]; then
-            MYSCOUTEE_PACKAGING_PROJECT_ROOT="$PWD" python3 "$PACKAGING/release/build/render-nginx-routes.py" --check
-          else
-            # A distribution-only checkout serves the tagged application policy.
-            git ls-files --error-unmatch config/nginx/http/public-routes.map
-            grep -Fxq '"/" 1;' config/nginx/http/public-routes.map
+          if [[ "$LAB_PARTIAL_SERVICES" == server,nginx || "$LAB_PARTIAL_SERVICES" == server,nginx,minio ]]; then
+            test -s "$FRONTEND/prod/app-version.json"
+            cp "$FRONTEND/prod/app-version.json" "$MYSCOUTEE_DIST_DIR/"
+            if [[ "${CHECK_ROUTES:-}" == true ]]; then
+              MYSCOUTEE_PACKAGING_PROJECT_ROOT="$PWD" python3 "$PACKAGING/release/build/render-nginx-routes.py" --check
+            else
+              # A distribution-only checkout serves the tagged application policy.
+              git ls-files --error-unmatch config/nginx/http/public-routes.map
+              grep -Fxq '"/" 1;' config/nginx/http/public-routes.map
+            fi
           fi
-          docker compose -f server/docker-compose-prod.yml build server nginx
+          IFS=, read -ra services <<< "$LOCAL_SERVICES"
+          docker compose -f server/docker-compose-prod.yml build "${services[@]}"
       - uses: fssrepository/myscoutee-ci/.github/actions/ghcr@0f6ecd6dcd11a786691ba5305d6ef76d8d0c68b1
-      - name: Publish with the package publisher and pull back both images
+        if: env.LOCAL_SERVICES != ''
+      - name: Publish with the package publisher and pull back the selected images
+        if: env.LOCAL_SERVICES != ''
         env:
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
         run: |
@@ -160,18 +183,26 @@ jobs:
           scope="$RUNNER_TEMP/partial-policy/config/packaging"
           mkdir -p "$scope/release"
           cp config/packaging/release/settings.json "$scope/release/"
-          jq -e '.images |= map(select(.service == "server" or .service == "nginx")) | select(.images | length == 2)' \
+          jq -e --arg services "$LOCAL_SERVICES" '
+            ($services | split(",")) as $selected |
+            .images |= map(select(.service | IN($selected[]))) |
+            select((.images | map(.service) | sort) == ($selected | sort))' \
             config/packaging/release-project.json > "$scope/release-project.json"
-          # GHCR can report an unknown blob immediately after accepting layers.
-          # Retry the same local images only for that registry response.
-          for attempt in 1 2 3; do
-            if MYSCOUTEE_PACKAGING_PROJECT_ROOT="$RUNNER_TEMP/partial-policy" bash "$PACKAGING/release/build/publish-images.sh" \
-                2>&1 | tee "$RUNNER_TEMP/partial-publish.log"; then
-              break
+          MYSCOUTEE_PACKAGING_PROJECT_ROOT="$RUNNER_TEMP/partial-policy" bash .lab/library/scripts/publish-images.sh
+      - name: Assemble the verified partial inventory
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin "refs/tags/v$MYSCOUTEE_VERSION" | cut -f1)" = "$(git rev-parse HEAD)"
+          inventory="$MYSCOUTEE_DIST_DIR/published-images.json"
+          if [[ "$SERVER_LANGUAGE" == go && "$EMBEDDED_SERVER" == false ]]; then
+            if [[ -z "$LOCAL_SERVICES" ]]; then
+              cp "$RUNNER_TEMP/owner-images.json" "$inventory"
+            else
+              jq -s '.[0] | .images += $owner[0].images' --slurpfile owner "$RUNNER_TEMP/owner-images.json" "$inventory" > "$inventory.tmp"
+              mv "$inventory.tmp" "$inventory"
             fi
-            [[ "$attempt" -lt 3 ]] && grep -Fxq 'unknown blob' "$RUNNER_TEMP/partial-publish.log" || exit 1
-            sleep "$((attempt * 10))"
-          done
+          fi
+          jq -e --arg services "$LAB_PARTIAL_SERVICES" '(.images | map(.service) | sort) == ($services | split(",") | sort)' "$inventory"
           jq -r '.images[].digest' "$MYSCOUTEE_DIST_DIR/published-images.json" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:

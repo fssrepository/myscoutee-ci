@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+from zipfile import ZipFile
 
 
 def framework():
@@ -138,12 +139,33 @@ def android_build(signed):
         command('npm', 'cache', 'add', STAGE / 'mobile.tgz')
     install(MOBILE)
     with android_inputs(signed):
-        command('npm', 'run', 'android', '--', 'testProdDebugUnitTest', 'assembleProdRelease', cwd=MOBILE)
+        command('npm', 'run', 'android', '--', 'testProdDebugUnitTest', 'assembleProdRelease',
+                'bundleProdRelease', cwd=MOBILE)
     suffix = '' if signed else '-unsigned'
     apk = MOBILE / f'android/app/build/outputs/apk/prod/release/app-prod-release{suffix}.apk'
     flags = [] if signed else ['--unsigned']
     command('npm', 'run', 'verify:apk', '--', *flags, apk, cwd=MOBILE)
-    return apk
+    bundle = MOBILE / 'android/app/build/outputs/bundle/prodRelease/app-prod-release.aab'
+    verify_bundle(apk, bundle, signed)
+    return apk, bundle
+
+
+def verify_bundle(apk, bundle, signed):
+    with ZipFile(apk) as package, ZipFile(bundle) as archive:
+        files = set(archive.namelist())
+        if not {'BundleConfig.pb', 'base/manifest/AndroidManifest.xml', 'base/dex/classes.dex'} <= files:
+            raise ValueError('Incomplete Android App Bundle')
+        if any(f.endswith(('.keystore', '.jks', 'keystore.properties', 'local.properties', 'google-services.json'))
+               for f in files):
+            raise ValueError('Private build input found in Android App Bundle')
+        signature = any(re.fullmatch(r'META-INF/[^/]+[.](RSA|DSA|EC)', f, re.I) for f in files)
+        if signature != signed:
+            raise ValueError('Unexpected Android App Bundle signing state')
+        expected = {f for f in package.namelist() if f.startswith(('assets/', 'lib/'))}
+        actual = {f[5:] for f in files if f.startswith(('base/assets/', 'base/lib/'))}
+        if ('assets/www/app-version.json' not in expected or expected != actual
+                or any(package.read(f) != archive.read('base/' + f) for f in expected)):
+            raise ValueError('Android App Bundle and APK payloads differ')
 
 
 def publish_unsigned_apk():
@@ -195,41 +217,46 @@ def main():
     revision = command('git', 'rev-parse', 'HEAD', capture=True).strip()
     os.environ.update(MYSCOUTEE_VERSION=version, SOURCE_DATE_EPOCH=command(
         'git', 'show', '-s', '--format=%ct', 'HEAD', capture=True).strip())
-    targets = {'web': f'frontend-{version}-web.tar.gz'}
+    targets = {'web': {'web': f'frontend-{version}-web.tar.gz'}}
     if enabled:
         suffix = '' if signed else '-unsigned'
-        targets['android'] = f'frontend-{version}-android{suffix}.apk'
+        stem = f'frontend-{version}-android{suffix}'
+        targets['android'] = {'android': stem + '.apk', 'android-bundle': stem + '.aab'}
     if args.stage == 'build':
         web(version, enabled, args.publish)
         return
     if args.stage in targets:
         out = ROOT / 'build/packages' / args.stage
         out.mkdir(exist_ok=True, parents=True)
-        source = STAGE / 'web.tar.gz' if args.stage == 'web' else android_build(signed)
-        name = targets[args.stage]
-        shutil.copyfile(source, out / name)
-        record = dict(revision=revision, version=version, target=args.stage, file=name,
-                      sha256=sha256(source.read_bytes()).hexdigest(),
-                      web=sha256((STAGE / 'web.tar.gz').read_bytes()).hexdigest())
-        (out / 'package.json').write_text(json.dumps(record, indent=2) + '\n')
+        sources = [STAGE / 'web.tar.gz'] if args.stage == 'web' else android_build(signed)
+        web_hash = sha256((STAGE / 'web.tar.gz').read_bytes()).hexdigest()
+        records = []
+        for (target, name), source in zip(targets[args.stage].items(), sources, strict=True):
+            shutil.copyfile(source, out / name)
+            records.append(dict(revision=revision, version=version, target=target, file=name,
+                                sha256=sha256(source.read_bytes()).hexdigest(), web=web_hash))
+        (out / 'package.json').write_text(json.dumps(records, indent=2) + '\n')
         return
     if args.stage != 'collect':
         parser.error('Android was disabled')
     records = []
-    for target in targets:
-        out = ROOT / 'build/packages' / target
-        entry = json.loads((out / 'package.json').read_text())
-        file = out / targets[target]
-        if (entry['target'] != target or entry['revision'] != revision or entry['version'] != version
-                or entry['file'] != file.name or file.is_symlink() or entry['sha256'] != sha256(file.read_bytes()).hexdigest()
-                or entry['web'] != (records[0] if records else entry)['sha256']):
-            raise ValueError('Frontend versions, revisions, web payloads or hashes differ')
-        records.append(entry)
+    packages = {}
+    for stage, names in targets.items():
+        out = ROOT / 'build/packages' / stage
+        entries = json.loads((out / 'package.json').read_text())
+        for (target, name), entry in zip(names.items(), entries, strict=True):
+            file = out / name
+            if (entry['target'] != target or entry['revision'] != revision or entry['version'] != version
+                    or entry['file'] != name or file.is_symlink() or entry['sha256'] != sha256(file.read_bytes()).hexdigest()
+                    or entry['web'] != (records[0] if records else entry)['sha256']):
+                raise ValueError('Frontend versions, revisions, web payloads or hashes differ')
+            records.append(entry)
+            packages[name] = file
     OUTPUT.mkdir(exist_ok=True, parents=True)
-    if set(OUTPUT.iterdir()) - {OUTPUT / p['file'] for p in records} - {OUTPUT / 'frontend-packages.json'}:
+    if set(OUTPUT.iterdir()) - {OUTPUT / name for name in packages} - {OUTPUT / 'frontend-packages.json'}:
         raise ValueError('Use a clean distribution directory for another version or target selection')
-    for item in records:
-        shutil.copyfile(ROOT / 'build/packages' / item['target'] / item['file'], OUTPUT / item['file'])
+    for name, file in packages.items():
+        shutil.copyfile(file, OUTPUT / name)
     (OUTPUT / 'frontend-packages.json').write_text(json.dumps(
         dict(version=version, revision=revision, packages=records), indent=2) + '\n')
 

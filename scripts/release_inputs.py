@@ -71,6 +71,28 @@ def stage(component, repository, version, destination, revision):
     print(f'Verified {repository} v{version} at {revision}')
 
 
+def verify_server_image(record, repository, version, revision):
+    """The owner supplies exactly one prod image for the selected Go release."""
+    repo = 'ghcr.io/' + repository.lower()
+    images = record['images']
+    if (record.get('version') != version or record.get('revision') != revision or len(images) != 1
+            or images[0].get('service') != 'server'
+            or images[0].get('reference') != f'{repo}:{version}-go-prod'
+            or not re.fullmatch(re.escape(repo) + '@sha256:[0-9a-f]{64}', images[0].get('digest', ''))
+            or not re.fullmatch('sha256:[0-9a-f]{64}', images[0].get('imageId', ''))):
+        raise ValueError('Server image does not match the selected release')
+
+
+def stage_server_image(repository, version, revision, destination):
+    with tempfile.TemporaryDirectory() as work:
+        subprocess.run(['gh', 'release', 'download', 'v' + version, '-R', repository,
+                        '--dir', work, '-p', 'published-images.json'], check=True)
+        inventory = Path(work) / 'published-images.json'
+        verify_server_image(json.loads(inventory.read_text()), repository, version, revision)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(inventory, destination)
+
+
 def external_owners(project, language):
     for role, path in [('frontend', 'frontend'), ('server', 'server/app')]:
         name = project.get(role)
@@ -81,12 +103,14 @@ def external_owners(project, language):
         yield role, name, path
 
 
-def stage_inputs(project, owner, version, frontend, language, candidate=False):
+def stage_inputs(project, owner, version, frontend, language, candidate=False, server_only=False, server_image=None):
     """The embedded frontend is built locally before tagging and by the app tag for publication."""
     selected = {}
-    if not project.get('frontend') and not candidate:
+    if not server_only and not project.get('frontend') and not candidate:
         stage('frontend', owner + '/' + project['project'], version, frontend, read('git', 'rev-parse', 'HEAD'))
     for role, name, path in external_owners(project, language):
+        if server_only and role == 'frontend':
+            continue
         repo = owner + '/' + name
         # A GitLab preview may precede the owner tag. Never substitute source for
         # a broken release or publish a preview as a verified distribution.
@@ -100,6 +124,10 @@ def stage_inputs(project, owner, version, frontend, language, candidate=False):
         if candidate and name == os.environ.get('LAB_UPSTREAM_PROJECT') and (
                 version != os.environ.get('LAB_UPSTREAM_VERSION') or revision != os.environ.get('LAB_UPSTREAM_REVISION')):
             raise ValueError('Owner release differs from downstream trigger')
+        if role == 'server' and server_image is not None:
+            stage_server_image(repo, version, revision, server_image)
+            selected[role] = revision
+            continue
         destination = frontend if role == 'frontend' else Path(path) / 'go/build/libs'
         stage(role, repo, version, destination, revision)
         selected[role] = revision
@@ -112,6 +140,8 @@ def main():
     parser.add_argument('repository')
     parser.add_argument('frontend', type=Path)
     parser.add_argument('language')
+    parser.add_argument('--services', choices=('server', 'server,nginx', 'server,nginx,minio'), default='server,nginx')
+    parser.add_argument('--server-image', type=Path, help='Consume the external Go image inventory instead of rebuilding it')
     args = parser.parse_args()
     if not re.fullmatch(r'\d+\.\d+\.\d+', args.version):
         parser.error('Expected a numeric product version')
@@ -119,7 +149,8 @@ def main():
     owner, product = args.repository.split('/')
     if project['project'] != product:
         parser.error('Project identity mismatch')
-    stage_inputs(project, owner, args.version, args.frontend, args.language)
+    stage_inputs(project, owner, args.version, args.frontend, args.language,
+                 server_only=args.services == 'server', server_image=args.server_image)
 
 
 if __name__ == '__main__':

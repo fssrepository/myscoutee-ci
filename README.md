@@ -262,3 +262,24 @@ See [configuration](guides/development/ci/configuration.md) and [dependencies](g
 Verified results and execution boundaries: [handoff](guides/development/ci/verification.md).
 
 Implementation tracking: [MSC-129 plan](guides/development/ci/MSC-129-plan.md).
+
+## Android release
+
+The Android job builds the APK and AAB together with the same production web
+archive. The release includes both files and their SHA-256 digests in
+`frontend-packages.json`. GitHub Packages retains its existing APK artifact.
+With signing disabled, the runner receives only the Firebase client configuration
+on a tag build. Keep the keystore and its properties on the signing machine.
+
+Download the unsigned APK, unsigned AAB and manifest for one tag to an empty
+directory. From the corresponding app checkout with the same tag and version
+code, run the following command using the matching CI checkout.
+
+```sh
+python3 ../myscoutee-ci/scripts/sign_android.py 1.6.1 /path/to/downloads
+```
+
+The command verifies the tagged revision, version, application ID, package
+hashes and shared payload. It uses the ignored Android keystore properties
+and writes both signed files into the download directory under `signed/`.
+Use the APK for a device and the AAB for Play Console.

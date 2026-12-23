@@ -16,10 +16,10 @@ class ReleaseInputs(unittest.TestCase):
         self.revision = 'a' * 40
         self.version = '1.6.0'
 
-    def plan(self, project):
+    def plan(self, project, *args):
         with patch.object(inputs, 'stage') as stage, patch.object(inputs, 'read', return_value=self.revision), \
                 patch.object(Path, 'read_text', return_value=json.dumps(project)), \
-                patch('sys.argv', ['release_inputs.py', self.version, 'owner/product', 'frontend/angular', 'go']):
+                patch('sys.argv', ['release_inputs.py', self.version, 'owner/product', 'frontend/angular', 'go', *args]):
             inputs.main()
         return [(call.args[0], call.args[1]) for call in stage.call_args_list]
 
@@ -29,6 +29,38 @@ class ReleaseInputs(unittest.TestCase):
 
     def test_embedded_product_uses_own_web_and_builds_local_server(self):
         self.assertEqual(self.plan(dict(project='product')), [('frontend', 'owner/product')])
+
+    def test_server_patch_skips_external_and_embedded_web_releases(self):
+        for web in ({}, {'frontend': 'web'}):
+            spec = dict(project='product', **web)
+            self.assertEqual(self.plan(spec, '--services', 'server'), [])
+            self.assertEqual(self.plan(dict(spec, server='api'), '--services', 'server'),
+                             [('server', 'owner/api')])
+
+    def test_server_image_skips_web_and_binary(self):
+        for candidate in (False, True):
+            with patch.object(inputs, 'stage') as stage, patch.object(inputs, 'stage_server_image') as image, \
+                    patch.object(inputs, 'read', return_value=self.revision):
+                spec = dict(project='app', frontend='web', server='api')
+                selected = inputs.stage_inputs(spec, 'org', self.version, self.root, 'go', candidate=candidate,
+                                               server_only=True, server_image=self.root / 'images.json')
+                self.assertEqual(selected, {'server': self.revision})
+                stage.assert_not_called()
+                image.assert_called_once_with('org/api', self.version, self.revision, self.root / 'images.json')
+
+    def test_reject_mixed_owner_inventory(self):
+        repo = 'ghcr.io/org/api'
+        image = dict(service='server', reference=f'{repo}:{self.version}-go-prod',
+                     digest=repo+'@sha256:'+'1'*64, imageId='sha256:'+'2'*64)
+        record = dict(version=self.version, revision=self.revision, images=[image])
+        def verify(data):
+            inputs.verify_server_image(data, 'org/api', self.version, self.revision)
+        verify(record)
+        for bad in (dict(revision='b'*40), dict(version='0.1.0'), dict(images=[image, image]),
+                    dict(images=[dict(image, service='nginx')]), dict(images=[dict(image, reference=repo+':latest')]),
+                    dict(images=[dict(image, digest='ghcr.io/org/other@sha256:'+'1'*64)])):
+            with self.assertRaises(ValueError):
+                verify(dict(record, **bad))
 
     def test_only_server_external(self):
         self.assertEqual(self.plan(dict(project='product', server='new-api')),
