@@ -65,7 +65,7 @@ class DashboardTests(unittest.TestCase):
 
         with patch('kubernetes.time.sleep'), patch('builtins.print'), patch('kubernetes.configure_environment') as configure:
             with self.assertRaisesRegex(RuntimeError, 'not connected'):
-                dashboard(API(), 'group/myscoutee-backend', 'group/ci')
+                dashboard(API(), 'group/myscoutee', 'group/ci')
             configure.assert_not_called()
 
 

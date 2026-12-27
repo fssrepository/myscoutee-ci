@@ -12,7 +12,27 @@ MANUAL_BUILD_TYPES = {'python-deb'}
 
 
 def read_catalog():
-    return json.loads((ROOT/'ci/projects.json').read_text())
+    projects = json.loads((ROOT/'ci/projects.json').read_text())
+    # Each product selects one server, one web client and zero or more mobile platforms.
+    base, frameworks = [], []
+    for app in projects.values():
+        if app['type'] != 'application':
+            continue
+        matrix = app['matrix']
+        mobile = matrix['mobile']
+        if (matrix['server'] not in ('go','java','rust','python','nodejs','dotnet','php')
+                or matrix['frontend'] not in ('angular','react') or not isinstance(mobile,list)
+                or any(name not in ('android','huawei','ios') for name in mobile)
+                or len(mobile) != len(set(mobile))):
+            raise ValueError('Invalid application build matrix')
+        for role in ('frontend','server'):
+            if role in app:
+                projects[app[role]]['matrix'] = matrix
+        base.extend([matrix['server'],matrix['frontend'],*mobile])
+        frameworks.append(matrix['frontend'])
+    projects['myscoutee-base']['targets'] = list(dict.fromkeys(base))
+    projects['myscoutee-components']['targets'] = list(dict.fromkeys(frameworks))
+    return projects
 
 
 def order(projects, selected=None):

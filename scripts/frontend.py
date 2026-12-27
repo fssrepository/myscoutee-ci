@@ -2,7 +2,7 @@
 import argparse
 import base64
 from contextlib import ExitStack, contextmanager
-from hashlib import sha256
+from hashlib import sha256, sha512
 import json
 import os
 from pathlib import Path
@@ -14,8 +14,21 @@ import tempfile
 from zipfile import ZipFile
 
 
+def matrix():
+    path = ROOT / 'config/ci/project.json'
+    return json.loads(path.read_text()).get('matrix', {}) if path.exists() else {}
+
+
+def mobile_targets():
+    names = json.loads(os.environ['MOBILE_TARGETS']) if os.environ.get('MOBILE_TARGETS') else matrix().get('mobile', ['android'])
+    if (not isinstance(names, list) or any(t not in ('android', 'huawei', 'ios') for t in names)
+            or len(names) != len(set(names))):
+        raise ValueError('Expected distinct mobile targets')
+    return names
+
+
 def framework():
-    name = os.environ.get('FRONTEND_FRAMEWORK') or 'angular'
+    name = os.environ.get('FRONTEND_FRAMEWORK') or matrix().get('frontend', 'angular')
     if name not in ('angular', 'react'):
         raise ValueError('Expected FRONTEND_FRAMEWORK=angular or react')
     return name
@@ -24,6 +37,7 @@ def framework():
 ROOT = Path.cwd()
 FRAMEWORK = framework()
 APP = ROOT if (ROOT / FRAMEWORK / 'package.json').is_file() else ROOT / 'frontend'
+OWNER = APP if (APP / 'config/ci/project.json').is_file() else ROOT
 WEB = APP / FRAMEWORK
 MOBILE = APP / 'mobile'
 OUTPUT = ROOT / 'build/distribution'
@@ -47,14 +61,26 @@ def install(path):
     command('npm', 'ci', '--prefer-offline', '--ignore-scripts', '--no-fund', '--no-audit', cwd=path)
 
 
+def cached_snapshot(pin):
+    if not pin or not pin.get('resolved', '').startswith('file:'):
+        return None
+    directory = MOBILE if pin['version'].endswith('-android') else WEB
+    archive = (directory / pin['resolved'][5:]).resolve()
+    if archive.parent != (OWNER / 'build/snapshots').resolve() or not archive.is_file():
+        return None
+    if 'sha512-' + base64.b64encode(sha512(archive.read_bytes()).digest()).decode() != pin['integrity']:
+        return None
+    return archive
+
+
 def snapshot(android, candidate=None):
     """Build the selected web workspace at its pinned revision without publishing it."""
     with tempfile.TemporaryDirectory() as name:
         base = Path(name)
         revision = BASE
         if candidate:
-            config = json.loads((ROOT / 'config/ci/project.json').read_text())
-            revision = config['frontend_snapshots']['base']
+            config = json.loads((OWNER / 'config/ci/project.json').read_text())
+            revision = config['base_snapshot']
             if not re.fullmatch(r'[0-9a-f]{40}', revision):
                 raise ValueError('Pin the Base snapshot to a Git commit')
         command('git', 'init', '-q', cwd=base)
@@ -69,7 +95,10 @@ def snapshot(android, candidate=None):
         client = base / 'frontend' / WEB.name
         install(client)
         command('npm', 'run', 'build', cwd=client)
-        for directory in ([client, base / 'mobile'] if android else [client]):
+        packages = [client]
+        if android:
+            packages.append(base / 'mobile' / 'android' if candidate else base / 'mobile')
+        for directory in packages:
             info = json.loads(command('npm', 'pack', '--json', '--ignore-scripts',
                                       '--pack-destination', base, cwd=directory, capture=True))[0]
             package = base / info['filename']
@@ -81,13 +110,25 @@ def snapshot(android, candidate=None):
                 else:
                     command('npm', 'cache', 'add', package)
             else:
+                if candidate:
+                    pin = android_pin()
+                    if info['version'] != pin['version'] or info['integrity'] != pin['integrity']:
+                        raise ValueError('Base candidate does not match the Android lock')
+                    copy_snapshot(package)
                 shutil.copyfile(package, STAGE / 'mobile.tgz')
 
 
 def copy_snapshot(archive):
-    destination = ROOT / 'build/snapshots'
+    destination = OWNER / 'build/snapshots'
     destination.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(archive, destination / archive.name)
+
+
+def android_pin():
+    lock = MOBILE / 'package-lock.json'
+    if not lock.is_file():
+        return {}
+    return json.loads(lock.read_text())['packages'].get('node_modules/@fssrepository/myscoutee-base-mobile', {})
 
 
 def prepare_dependencies(android, publish):
@@ -100,15 +141,24 @@ def prepare_dependencies(android, publish):
     if WEB.name == 'angular' and not components:
         raise ValueError('Missing Angular Components lock')
     base = deps.get('node_modules/@fssrepository/myscoutee-base', {})
-    pins = [pin for pin in (components, base) if pin]
+    mobile = android_pin() if android else {}
+    pins = [pin for pin in (components, base, mobile) if pin]
     snapshots = [pin for pin in pins if '-snapshot-' in pin['version']]
     legacy = components and components['version'].endswith('-snapshot')
     if publish and any('-snapshot' in pin['version'] or pin.get('resolved', '').startswith('file:') for pin in pins):
         raise ValueError('Publish and lock the frontend dependencies before tagging the application')
     if snapshots:
-        if base not in snapshots or not all(pin['version'].endswith('-snapshot-' + WEB.name) for pin in snapshots):
+        if base not in snapshots or not all(pin['version'].endswith('-snapshot-' + WEB.name)
+                                             for pin in snapshots if pin is not mobile):
             raise ValueError('Snapshot and selected frontend must match')
-        snapshot(False, base)
+        if mobile in snapshots and mobile['version'] != base['version'].removesuffix(WEB.name) + 'android':
+            raise ValueError('Android and web must use one Base snapshot')
+        local = [cached_snapshot(pin) for pin in snapshots]
+        if all(local):
+            if mobile in snapshots:
+                shutil.copyfile(local[snapshots.index(mobile)], STAGE / 'mobile.tgz')
+        else:
+            snapshot(mobile in snapshots, base)
     elif not publish and os.environ.get('CI') == 'true' and (legacy or (WEB.name == 'react' and not components)):
         snapshot(android)
 
@@ -168,21 +218,42 @@ def prepare_web():
             raise ValueError(f'Unexpected files in {WEB.name}/prod')
 
 
-def android_build(signed):
+def android_build(signed, store='android'):
     prepare_web()
     if (STAGE / 'mobile.tgz').is_file():
-        command('npm', 'cache', 'add', STAGE / 'mobile.tgz')
+        if '-snapshot-android' in android_pin().get('version', ''):
+            pin = android_pin()
+            destination = (MOBILE / pin['resolved'].removeprefix('file:')).resolve()
+            if destination.parent != (OWNER / 'build/snapshots').resolve():
+                raise ValueError('Android snapshots must be local package archives')
+            destination.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(STAGE / 'mobile.tgz', destination)
+        else:
+            command('npm', 'cache', 'add', STAGE / 'mobile.tgz')
     install(MOBILE)
     with android_inputs(signed):
-        command('npm', 'run', 'android', '--', 'testProdDebugUnitTest', 'assembleProdRelease',
+        options = ['-Pmobile.store=huawei'] if store == 'huawei' else []
+        command('npm', 'run', 'android', '--', *options, 'testProdDebugUnitTest', 'assembleProdRelease',
                 'bundleProdRelease', cwd=MOBILE)
     suffix = '' if signed else '-unsigned'
-    apk = MOBILE / f'android/app/build/outputs/apk/prod/release/app-prod-release{suffix}.apk'
+    output = MOBILE / ('huawei' if store == 'huawei' else 'android/app') / 'build/outputs'
+    apk = output / f'apk/prod/release/app-prod-release{suffix}.apk'
     flags = [] if signed else ['--unsigned']
     command('npm', 'run', 'verify:apk', '--', *flags, apk, cwd=MOBILE)
-    bundle = MOBILE / 'android/app/build/outputs/bundle/prodRelease/app-prod-release.aab'
+    bundle = output / 'bundle/prodRelease/app-prod-release.aab'
     verify_bundle(apk, bundle, signed)
     return apk, bundle
+
+
+def ios_build():
+    prepare_web()
+    install(MOBILE)
+    command('npm', 'run', 'ios', '--', 'prod', '--test', cwd=MOBILE)
+    products = MOBILE / 'ios/build/project/build/DerivedData/Build/Products/Debug-iphonesimulator'
+    app, = products.glob('*.app')
+    output = STAGE / 'ios-simulator.zip'
+    command('ditto', '-c', '-k', '--keepParent', app, output)
+    return [output]
 
 
 def verify_bundle(apk, bundle, signed):
@@ -237,11 +308,16 @@ def publish_unsigned_apk():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stage', choices=['snapshot', 'build', 'web', 'android', 'collect', 'publish-unsigned-apk'])
+    parser.add_argument('stage', choices=['plan', 'snapshot', 'build', 'web', 'android', 'huawei', 'ios', 'collect', 'publish-unsigned-apk'])
     parser.add_argument('--publish', action='store_true', help='Require stable dependencies and a matching release version')
     args = parser.parse_args()
+    mobile = mobile_targets()
+    if args.stage == 'plan':
+        print(json.dumps(mobile, separators=(',', ':')))
+        return
+    enabled = 'android' in mobile or 'huawei' in mobile
     if args.stage == 'snapshot':
-        prepare_dependencies(False, args.publish)
+        prepare_dependencies(enabled, args.publish)
         return
     if args.stage == 'publish-unsigned-apk':
         publish_unsigned_apk()
@@ -249,24 +325,31 @@ def main():
     version = os.environ.get('MYSCOUTEE_VERSION') or json.loads((WEB / 'package.json').read_text())['version']
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         raise ValueError('Expected a numeric frontend version')
-    enabled = flag('FRONTEND_ANDROID', 'true')
     signed = enabled and flag('ANDROID_SIGN', 'false')
     os.environ['ANDROID_SIGN'] = 'true' if signed else 'false'
     revision = command('git', 'rev-parse', 'HEAD', capture=True).strip()
     os.environ.update(MYSCOUTEE_VERSION=version, SOURCE_DATE_EPOCH=command(
         'git', 'show', '-s', '--format=%ct', 'HEAD', capture=True).strip())
     targets = {'web': {'web': f'frontend-{version}-web.tar.gz'}}
-    if enabled:
-        suffix = '' if signed else '-unsigned'
-        stem = f'frontend-{version}-android{suffix}'
-        targets['android'] = {'android': stem + '.apk', 'android-bundle': stem + '.aab'}
+    for target in mobile:
+        if target == 'ios':
+            targets[target] = {'ios-simulator': f'frontend-{version}-ios-simulator.zip'}
+        else:
+            suffix = '' if signed else '-unsigned'
+            stem = f'frontend-{version}-{target}{suffix}'
+            targets[target] = {target: stem + '.apk', target+'-bundle': stem + '.aab'}
     if args.stage == 'build':
         web(version, enabled, args.publish)
         return
     if args.stage in targets:
         out = ROOT / 'build/packages' / args.stage
         out.mkdir(exist_ok=True, parents=True)
-        sources = [STAGE / 'web.tar.gz'] if args.stage == 'web' else android_build(signed)
+        if args.stage == 'web':
+            sources = [STAGE / 'web.tar.gz']
+        elif args.stage == 'ios':
+            sources = ios_build()
+        else:
+            sources = android_build(signed, args.stage)
         web_hash = sha256((STAGE / 'web.tar.gz').read_bytes()).hexdigest()
         records = []
         for (target, name), source in zip(targets[args.stage].items(), sources, strict=True):
@@ -276,7 +359,7 @@ def main():
         (out / 'package.json').write_text(json.dumps(records, indent=2) + '\n')
         return
     if args.stage != 'collect':
-        parser.error('Android was disabled')
+        parser.error('Requested mobile target is disabled')
     records = []
     packages = {}
     for stage, names in targets.items():

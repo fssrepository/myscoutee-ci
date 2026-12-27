@@ -10,11 +10,11 @@ from monolith import deploy
 
 class MonolithTests(unittest.TestCase):
     def test_both_products_initialize_only_configuration_as_the_image_user(self):
-        for product in ('myscoutee-backend', 'myscoutee-template'):
+        for product in ('myscoutee', 'myscoutee-template'):
             with self.subTest(product=product), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 services = ['server', 'nginx', 'minio', 'mcp']
-                if product == 'myscoutee-backend': services += ['registry', 'payment-simulator']
+                if product == 'myscoutee': services += ['registry', 'payment-simulator']
                 spec = {'project': product + '-ci-monolith', 'compose': 'server/docker-compose.e2e.yml',
                         'images': {name: name for name in services},
                         'apiEnvironment': {'MEMBER_USER': ''}, 'httpPort': 18081, 'httpsPort': 18443, 'stunPort': 13479}

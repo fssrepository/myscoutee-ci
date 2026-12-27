@@ -1,3 +1,9 @@
+spec:
+  inputs:
+    targets:
+      type: array
+      default: []
+---
 # Included by each repository config/ci/pipeline.yml at the pinned LAB_CI_REF.
 # This pipeline uses a dedicated shell group runner and pipeline-specific trees.
 workflow:
@@ -61,7 +67,7 @@ base:package:
       exists: [config/packaging/packages.py]
   parallel:
     matrix:
-      - BASE_TARGET: [java, go, rust, python, nodejs, dotnet, php, angular, react, mobile]
+      - BASE_TARGET: $[[ inputs.targets ]]
   script:
     - python3 config/packaging/packages.py build "$BASE_TARGET"
 
@@ -73,7 +79,7 @@ components:package:
       exists: [scripts/pack.mjs]
   parallel:
     matrix:
-      - UI_TARGET: [angular, react]
+      - UI_TARGET: $[[ inputs.targets ]]
   script:
     - npm run build -w "packages/$UI_TARGET"
     - if [ "$UI_TARGET" = angular ]; then npm run prepare:release -w packages/angular; fi

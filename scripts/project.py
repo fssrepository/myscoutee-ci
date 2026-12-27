@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 
 from catalog import read_catalog, consumers
-from frontend import framework
+from frontend import framework, mobile_targets
 from release_inputs import stage_inputs, external_owners
 from version import plan, VERSION, release_kind, package_base
 import terraform_module
@@ -85,6 +85,11 @@ class Project:
             local=json.loads(descriptor.read_text())
             expected={'project':self.name,**{k:v for k,v in self.spec.items() if k!='workspace_path'}}
             if local!=expected: raise ValueError('Project CI metadata differs from the pinned catalog; update both together')
+        if 'matrix' in self.spec:
+            matrix=self.spec['matrix']
+            os.environ.setdefault('SERVER_LANGUAGE',matrix['server'])
+            os.environ.setdefault('FRONTEND_FRAMEWORK',matrix['frontend'])
+            os.environ.setdefault('MOBILE_TARGETS',json.dumps(matrix['mobile']))
         self.kind = self.spec['type']
         self.base_matrix = self.kind == 'java-base' and (self.root/'config/packaging/packages.py').is_file()
         if self.kind=='application':
@@ -212,7 +217,12 @@ class Project:
                 path.write_text(json.dumps(data,indent=2)+'\n')
         if (self.root/'VERSION').exists(): (self.root/'VERSION').write_text(self.release['version']+'\n')
         if self.base_matrix:
-            self.cmd('python3','config/packaging/packages.py','set-version',self.release['version'])
+            planned=json.loads(self.cmd('python3','config/packaging/packages.py','plan',capture=True))['version']
+            if planned.endswith('-snapshot'):
+                self.release['version']=planned
+                self.plan_file.write_text(json.dumps(self.release,indent=2)+'\n')
+            else:
+                self.cmd('python3','config/packaging/packages.py','set-version',self.release['version'])
         elif self.kind == 'java-base':
             path=self.root/'server/java/gradle.properties'
             path.write_text(re.sub(r'^version=.*$', 'version='+base_maven_version(self.release['version']),path.read_text(),flags=re.M))
@@ -248,10 +258,10 @@ class Project:
 
     def dependencies(self):
         self.consume_upstream()
-        if self.kind in ('application','frontend') and self.spec.get('frontend_snapshots'):
+        if self.kind in ('application','frontend') and (self.spec.get('base_snapshot') or self.spec.get('frontend')):
             self.cmd('python3',Path(__file__).with_name('frontend.py'),'snapshot')
-        if self.base_matrix:
-            # All matrix jobs must package the same versioned, clean revision.
+        if self.base_matrix and not self.release['version'].endswith('-snapshot'):
+            # Release candidates embed dependency edits. Snapshots identify the original source.
             self.snapshot()
         revision=os.environ.get('LAB_MICROSERVICES_REVISION')
         if self.kind=='application' and revision:
@@ -288,7 +298,8 @@ class Project:
             changed=False
             directories=('.',self.frontend_dir,'config/packaging','tests/e2e','tests/qa') if self.kind=='application' else ('.',)
             if self.kind=='frontend': directories=(self.frontend_dir,)
-            if self.kind=='java-base': directories=('frontend/angular','frontend/react')
+            if self.kind=='java-base':
+                directories=tuple('frontend/'+t for t in self.spec['targets'] if t in ('angular','react'))
             for directory in directories:
                 path=self.root/directory/'package.json'
                 if not path.exists(): continue
@@ -313,7 +324,9 @@ class Project:
                 if manifest.is_file():
                     for workspace, section, package, target in [
                             (directory, 'dependencies', '@fssrepository/myscoutee-base', Path(directory).name),
-                            (str(Path(directory).parent/'mobile'), 'devDependencies', '@fssrepository/myscoutee-base-mobile', 'mobile')]:
+                            (str(Path(directory).parent/'mobile'), 'devDependencies', '@fssrepository/myscoutee-base-mobile',
+                             'android' if 'android' in json.loads(os.environ.get('LAB_UPSTREAM_TARGETS','[]')) else 'mobile')]:
+                        if target in ('android','mobile') and not set(mobile_targets()).intersection({'android','huawei'}): continue
                         manifest=self.root/workspace/'package.json'
                         data=json.loads(manifest.read_text())
                         if package not in data[section]: raise ValueError('Missing Base dependency '+package)
@@ -379,6 +392,18 @@ class Project:
         else:
             raise ValueError('No dependency binding for '+upstream)
 
+    def server_language(self):
+        return self.cmd('bash','-ec','source "$1"; release_backend_language "$2"',
+                        '_',self.packaging/'release/lib/release-config.sh',self.root/'server',capture=True)
+
+    def prepare_server(self,language,tests_only=False):
+        if language=='go':
+            self.cmd('bash',Path(__file__).with_name('go-server.sh'),*(['--test'] if tests_only else []),'server/app/go')
+            return
+        self.cmd('bash','-ec','source "$1"; release_server_build_context "$2" "$3" "$4"',
+                 '_',self.packaging/'release/lib/release-config.sh',self.root/'server',
+                 'https://github.com/fssrepository/myscoutee-base.git',language)
+
     def test(self):
         (self.state/'tests.json').unlink(missing_ok=True)
         self.fixtures()
@@ -390,13 +415,20 @@ class Project:
         elif self.kind=='frontend': self.npm(self.frontend_dir,'test','--','--watch=false')
         elif self.kind=='go-image':
             self.cmd('go','test','-race',*(['-p','1'] if self.name=='myscoutee-registry' else []),'./...')
+        elif self.base_matrix:
+            # The selected packages already run their own tests before collection.
+            self.verify_base_packages()
         elif self.kind=='java-base': self.cmd('./gradlew','--no-daemon','--parallel','check',cwd=self.root/'server/java')
         elif self.kind=='java-client': self.cmd('./gradlew','--no-daemon','check')
         elif self.kind=='python-deb': self.cmd('python3','-m','unittest','discover','-s','tests','-v')
         elif self.kind=='application':
-            support=Path(required('LAB_MICROSERVICES_SOURCE')).resolve()
-            self.cmd('bash',support/'tools/run-backend-junit.sh','standard')
-            self.cmd(str(support/'gradlew'),'--no-daemon',':bootstrap-tests:test')
+            language=self.server_language()
+            if language=='go':
+                self.prepare_server(language,tests_only=True)
+            elif language=='java':
+                support=Path(required('LAB_MICROSERVICES_SOURCE')).resolve()
+                self.cmd('bash',support/'tools/run-backend-junit.sh','standard')
+                self.cmd(str(support/'gradlew'),'--no-daemon',':bootstrap-tests:test')
             if (self.root/self.frontend_dir/'package.json').exists():
                 self.npm(self.frontend_dir,'test','--','--watch=false')
             self.packaging_command('seed-parity')
@@ -420,7 +452,8 @@ class Project:
             version_base = metadata['version']
         stem = package.removeprefix('@').replace('/', '-')
         result = []
-        for target in ('react', 'angular'):
+        targets=self.spec.get('targets',[framework()])
+        for target in targets:
             version = version_base + '-' + target
             directory = self.dist if published else self.root/'build/packages'/target
             archive = directory/(stem+'-'+version+'.tgz')
@@ -435,14 +468,25 @@ class Project:
         version=self.release['version']
         if self.component_matrix:
             if not os.environ.get('GITLAB_CI'):
-                self.npm('.', 'run', 'build:matrix')
-                self.npm('.', 'run', 'pack:matrix')
+                for target in self.spec['targets']:
+                    self.npm('.', 'run', 'build', '-w', 'packages/'+target)
+                    if target=='angular': self.npm('.', 'run', 'prepare:release', '-w', 'packages/angular')
+                    self.cmd('node','scripts/pack.mjs',target)
             self.component_archives()
         elif self.kind=='angular-library':
             self.npm('.','run','build')
             self.npm('.','run','prepare:release')
-        elif self.name=='myscoutee-server':
-            self.cmd('bash',Path(__file__).with_name('go-server.sh'),'go')
+        elif self.name=='myscoutee-backend':
+            language=required('SERVER_LANGUAGE')
+            if language=='go':
+                self.cmd('bash',Path(__file__).with_name('go-server.sh'),'go')
+            elif language=='java':
+                self.cmd('./gradlew','--no-daemon','check','bootJar',cwd=self.root/'java')
+            elif language=='rust':
+                self.cmd('cargo','test','--locked',cwd=self.root/'rust')
+                self.cmd('cargo','build','--release','--locked',cwd=self.root/'rust')
+            else:
+                raise ValueError('This server does not provide '+language)
         elif self.kind=='frontend':
             self.test()
             self.npm(self.frontend_dir,'run','build:prod')
@@ -469,9 +513,7 @@ class Project:
             image_id=self.cmd('docker','image','inspect','--format','{{.Id}}',image,capture=True)
             (self.state/'images.json').write_text(json.dumps([{'reference':image,'imageId':image_id}],indent=2)+'\n')
         elif self.kind=='application':
-            config=self.packaging/'release/lib/release-config.sh'
-            language=self.cmd('bash','-ec','source "$1"; release_backend_language "$2"',
-                              '_',config,self.root/'server',capture=True)
+            language=self.server_language()
             selected={}
             spec=dict(self.spec, project=self.name)
             owners=list(external_owners(spec,language))
@@ -483,10 +525,7 @@ class Project:
             receipt=self.state/'owner-inputs.json'
             receipt.write_text(json.dumps({'version':version,'language':language,'selected':selected}))
             if 'server' not in selected:
-                self.cmd('bash','-ec','source "$1"; release_server_build_context "$2" "$3" "$4"',
-                    '_',config,self.root/'server','https://github.com/fssrepository/myscoutee-base.git',language)
-                if language=='go':
-                    self.cmd('bash',Path(__file__).with_name('go-server.sh'),'server/app/go','../myscoutee-base/server/go')
+                self.prepare_server(language)
             if 'frontend' not in selected and (self.root/self.frontend_dir/'package.json').exists():
                 self.npm(self.frontend_dir,'test','--','--watch=false')
             self.cmd('npm','--prefix','config/packaging','run','release','--','build-production',
@@ -809,13 +848,12 @@ class Project:
 
     def verify_base_packages(self):
         manifest=json.loads((self.dist/'base-packages.json').read_text())
-        plan=json.loads(self.cmd('python3','config/packaging/packages.py','plan',
-            env=dict(os.environ,BASE_TARGETS='all'),capture=True))
+        plan=json.loads(self.cmd('python3','config/packaging/packages.py','plan',capture=True))
         revision=self.cmd('git','rev-parse','HEAD',capture=True)
         if (manifest['version']!=self.release['version'] or plan['version']!=manifest['version']
                 or manifest['revision']!=revision
                 or [p['target'] for p in manifest['packages']]!=plan['target']):
-            raise ValueError('Only a complete Base matrix at the tested revision may be released')
+            raise ValueError('The packages must match the selected Base targets and tested revision')
         for package in manifest['packages']:
             if (package['revision']!=revision or package['version']!=plan['version']+'-'+package['target']
                     or Path(package['file']).name!=package['file']
@@ -826,7 +864,7 @@ class Project:
     def publish_npm_archive(self,archive,package,version):
         registry=required('LAB_NPM_REGISTRY')
         tag = version.partition('-')[2]
-        flags = ['--tag', tag] if tag in ('angular', 'react', 'mobile', 'nodejs') else []
+        flags = ['--tag', tag] if tag in ('angular', 'react', 'android', 'huawei', 'ios', 'nodejs') else []
         self.cmd('npm','publish',archive,'--registry',registry,'--ignore-scripts',*flags)
         actual=self.cmd('npm','view',package+'@'+version,'dist.integrity','--registry',registry,capture=True)
         expected='sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
@@ -834,7 +872,9 @@ class Project:
 
     def verify_frontend_release(self):
         if self.base_matrix:
-            directories = ('frontend/angular', 'frontend/react')
+            if self.release and self.release['version'].endswith('-snapshot'):
+                raise ValueError('Cannot publish a Base snapshot')
+            directories = tuple('frontend/'+t for t in self.spec['targets'] if t in ('angular','react'))
         elif self.kind in ('application', 'frontend') and not self.spec.get('frontend'):
             directories = (self.frontend_dir,)
         else:
@@ -889,12 +929,14 @@ class Project:
             self.publish_npm_archive(archive,package,self.release['version'])
         elif self.base_matrix:
             packages=self.verify_base_packages()
-            required('LAB_NPM_REGISTRY')
-            self.publish_maven(repository)
+            if any(p['target'] in ('angular','react','nodejs','android','huawei','ios') for p in packages):
+                required('LAB_NPM_REGISTRY')
+            if any(p['target']=='java' for p in packages):
+                self.publish_maven(repository)
             for entry in packages:
                 target=entry['target']
-                if target in ('angular','react','nodejs','mobile'):
-                    directory={'angular':'frontend/angular','react':'frontend/react','mobile':'mobile','nodejs':'server/nodejs'}[target]
+                if target in ('angular','react','nodejs','android','huawei','ios'):
+                    directory={'angular':'frontend/angular','react':'frontend/react','android':'mobile/android','huawei':'mobile/huawei','ios':'mobile/ios','nodejs':'server/nodejs'}[target]
                     name=json.loads((self.root/directory/'package.json').read_text())['name']
                     self.publish_npm_archive(self.dist/entry['file'],name,entry['version'])
         elif self.kind in ('java-base','java-client'):
@@ -1090,6 +1132,8 @@ class Project:
         group=required('LAB_GROUP_PATH')
         variables={'LAB_UPSTREAM_PROJECT':self.name,'LAB_UPSTREAM_VERSION':published['version'],
                    'LAB_UPSTREAM_REVISION':published['revision']}
+        if self.base_matrix:
+            variables['LAB_UPSTREAM_TARGETS']=json.dumps([p['target'] for p in self.verify_base_packages()])
         if self.kind in ('npm','angular-library'): variables['LAB_UPSTREAM_PACKAGE']=json.loads((self.root/'package.json').read_text())['name']
         if self.kind in ('go-image','nginx-image'):
             variables['LAB_UPSTREAM_IMAGE']=json.loads((self.dist/'published-images.json').read_text())['images'][0]['digest']

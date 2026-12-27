@@ -1,9 +1,9 @@
 ci_access:
   projects:
-    - id: myscoutee/myscoutee-backend
+    - id: myscoutee/myscoutee
 user_access:
   access_as:
     agent: {}
   projects:
-    - id: myscoutee/myscoutee-backend
+    - id: myscoutee/myscoutee
     - id: myscoutee/ci

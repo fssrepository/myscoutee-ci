@@ -20,7 +20,7 @@ from project import Project, digest
 
 class ConfigurationTests(unittest.TestCase):
     def test_maven_file_credentials_survive_the_packaging_shell(self):
-        for name in ('myscoutee-backend','myscoutee-template'):
+        for name in ('myscoutee','myscoutee-template'):
             with self.subTest(project=name), tempfile.TemporaryDirectory() as directory:
                 path=Path(directory)/'gradle.properties'
                 path.write_text('gpr.user=fixture-user\ngpr.key=fixture-token\n')
@@ -64,8 +64,24 @@ class ConfigurationTests(unittest.TestCase):
 
 
 class CandidateTests(unittest.TestCase):
+    def test_application_tests_follow_the_release_server_language(self):
+        for language in ('go','java','rust'):
+            with self.subTest(language=language), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
+                    'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee',
+                    'LAB_MICROSERVICES_SOURCE':directory},clear=True):
+                project=Project()
+                project.release={'pipeline':'1'}
+                with patch.object(project,'server_language',return_value=language), patch.object(project,'cmd') as command:
+                    project.test()
+                calls=[str(c.args) for c in command.call_args_list]
+                self.assertEqual(any('run-backend-junit.sh' in c for c in calls),language=='java')
+                self.assertEqual(any(':bootstrap-tests:test' in c for c in calls),language=='java')
+                self.assertEqual(any('go-server.sh' in c and '--test' in c for c in calls),language=='go')
+                self.assertTrue(any('seed-parity' in c for c in calls))
+
+
     def test_build_stops_on_unit_test_failures(self):
-        for name in ('myscoutee-frontend', 'myscoutee-payment-simulator', 'myscoutee-server'):
+        for name in ('myscoutee-frontend', 'myscoutee-payment-simulator', 'myscoutee-backend'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
                     'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': name}, clear=True):
                 project = Project()
@@ -74,7 +90,7 @@ class CandidateTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'test failed'):
                         project.build()
                     run.assert_called_once()
-                    if name == 'myscoutee-server':
+                    if name == 'myscoutee-backend':
                         self.assertEqual(Path(run.call_args.args[1]).name, 'go-server.sh')
                     else:
                         self.assertIn('test', run.call_args.args)
@@ -128,7 +144,7 @@ class CandidateTests(unittest.TestCase):
             self.assertFalse((candidate.state / 'pages-publish').exists())
 
     def test_infra_start_reconciles_terraform_without_building_application(self):
-        for name in ('myscoutee-backend', 'myscoutee-template'):
+        for name in ('myscoutee', 'myscoutee-template'):
             with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
                     'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': name,
                     'LAB_MICROSERVICES_SOURCE': '/owned/runtime'}, clear=True):
@@ -159,7 +175,7 @@ class CandidateTests(unittest.TestCase):
 
     def test_kvm_retry_report_does_not_change_immutable_delivery_files(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
-                'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee-backend',
+                'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee',
                 'LAB_MICROSERVICES_SOURCE': '/owned/runtime'}, clear=True):
             candidate = Project()
             lock = candidate.root / 'config/microservices/deploy/images.go.lock.json'
@@ -186,7 +202,7 @@ class CandidateTests(unittest.TestCase):
 
     def test_local_registry_contains_releases_not_candidate_versions(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
-                'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee-backend',
+                'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee',
                 'CI_REGISTRY': 'registry.test', 'CI_REGISTRY_IMAGE': 'registry.test/product',
                 'CI_REGISTRY_USER': 'fixture', 'CI_REGISTRY_PASSWORD': 'fixture'}, clear=True):
             candidate = Project()
@@ -201,7 +217,7 @@ class CandidateTests(unittest.TestCase):
                                      'registry.test/product/kvm/help:1.5.1'])
 
     def test_kvm_verification_uses_the_existing_native_owner(self):
-        for name in ('myscoutee-backend','myscoutee-template'):
+        for name in ('myscoutee','myscoutee-template'):
             with self.subTest(project=name), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
                     'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name,'LAB_TARGET':'kvm',
                     'LAB_VERIFY_URL':'http://wrong-environment.invalid',
@@ -220,7 +236,7 @@ class CandidateTests(unittest.TestCase):
                     native.assert_called_once_with('python3',Path('/owned/runtime/tools/check-public.py'))
 
     def test_application_release_keeps_artifacts_in_its_own_repository(self):
-        for name in ('myscoutee-backend', 'myscoutee-template'):
+        for name in ('myscoutee', 'myscoutee-template'):
             repository = 'example/' + name
             environment = {'CI_PROJECT_NAME': name, 'CI_PROJECT_ID': '14',
                 'CI_COMMIT_BRANCH': 'master', 'CI_DEFAULT_BRANCH': 'master',
@@ -232,7 +248,7 @@ class CandidateTests(unittest.TestCase):
                 candidate = Project()
                 candidate.release = {'version': '1.5.1', 'delivery': 'partial'}
                 self.assertEqual(candidate.frontend_dir, 'frontend/angular')
-                package = 'myscoutee' if name == 'myscoutee-backend' else name
+                package = name
                 policy = candidate.root / 'config/packaging/release-project.json'
                 policy.parent.mkdir(parents=True)
                 policy.write_text(json.dumps({'packageName': package}))
@@ -322,13 +338,13 @@ class CandidateTests(unittest.TestCase):
                 self.assertEqual([p.name for p in candidate.github_release_assets()],expected)
 
     def test_only_the_selected_server_package_is_a_release_asset(self):
-        for name in ('myscoutee-backend','myscoutee-template'):
+        for name in ('myscoutee','myscoutee-template'):
             with self.subTest(project=name), tempfile.TemporaryDirectory() as directory, patch.dict(
                     os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name},clear=True):
                 candidate=Project(); candidate.release={'version':'1.6.0'}
                 policy=candidate.root/'config/packaging/release-project.json'
                 policy.parent.mkdir(parents=True)
-                package='myscoutee' if name=='myscoutee-backend' else name
+                package = name
                 policy.write_text(json.dumps({'packageName':package}))
                 with patch.object(candidate,'server_suffix',return_value='-go'):
                     for suffix in ('','-java','-rust'):
@@ -346,7 +362,7 @@ class CandidateTests(unittest.TestCase):
 
     def test_application_records_separately_released_images_without_rebuilding(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
-            'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-backend'},clear=True):
+            'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee'},clear=True):
             candidate=Project(); candidate.release={'version':'1.5.1'}
             policy=candidate.root/'config/packaging/release-project.json'; policy.parent.mkdir(parents=True)
             policy.write_text(json.dumps({'images':[{'service':'registry-demo','container':'registry-demo','repository':'myscoutee-registry','tagSuffix':'prod'}]}))
@@ -366,7 +382,7 @@ class CandidateTests(unittest.TestCase):
             self.assertEqual(command.call_count,1)
 
     def test_feature_release_stops_before_artifacts_or_external_writes(self):
-        for name in ('myscoutee-backend','myscoutee-template'):
+        for name in ('myscoutee','myscoutee-template'):
             with self.subTest(project=name), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
                 'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name,
                 'CI_COMMIT_BRANCH':'feature/MSC-129-ci-1.5.1','CI_DEFAULT_BRANCH':'master'},clear=True):
@@ -377,7 +393,7 @@ class CandidateTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('git'), 'Native Git prepare integration')
     def test_base_version_belongs_to_the_java_source_owner(self):
-        for name, folder in [('myscoutee-server','java'), ('myscoutee-template','server/app/java')]:
+        for name, folder in [('myscoutee-backend','java'), ('myscoutee-template','server/app/java')]:
             with self.subTest(project=name), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
                     'CI_PROJECT_DIR':directory, 'CI_PROJECT_NAME':name,
                     'LAB_UPSTREAM_PROJECT':'myscoutee-base', 'LAB_UPSTREAM_VERSION':'1.5.2'}, clear=True):
@@ -392,7 +408,7 @@ class CandidateTests(unittest.TestCase):
 
     def test_component_archives_require_both_versions_and_reject_a_swapped_package(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
-                'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee-components'}, clear=True):
+                'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee-components','BASE_TARGETS':'all'}, clear=True):
             root = Path(directory)
             name = '@fssrepository/myscoutee-components'
             (root/'package.json').write_text(json.dumps({'name': name}))
@@ -410,6 +426,8 @@ class CandidateTests(unittest.TestCase):
                     package.addfile(info, io.BytesIO(payload))
                 archives.append(path)
                 if target == 'angular':
+                    self.assertEqual([entry[2] for entry in project.component_archives()], ['1.6.2-angular'])
+                    project.spec['targets']=['react','angular']
                     with self.assertRaises(FileNotFoundError):
                         project.component_archives()
             self.assertEqual([entry[2] for entry in project.component_archives()], ['1.6.2-react', '1.6.2-angular'])
@@ -422,7 +440,7 @@ class CandidateTests(unittest.TestCase):
             package = '@fssrepository/myscoutee-components'
             with self.subTest(consumer=consumer), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
                     'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': consumer, 'FRONTEND_FRAMEWORK': 'react',
-                    'LAB_UPSTREAM_PROJECT': 'myscoutee-components', 'LAB_UPSTREAM_VERSION': '1.6.2',
+                    'BASE_TARGETS':'all', 'LAB_UPSTREAM_PROJECT': 'myscoutee-components', 'LAB_UPSTREAM_VERSION': '1.6.2',
                     'LAB_UPSTREAM_PACKAGE': package}, clear=True):
                 section = 'peerDependencies' if consumer == 'myscoutee-base' else 'dependencies'
                 root = Path(directory)/'frontend'
@@ -430,6 +448,7 @@ class CandidateTests(unittest.TestCase):
                     (root/framework).mkdir(parents=True)
                     (root/framework/'package.json').write_text(json.dumps({section: {package: '1.6.1-' + framework}}))
                 project = Project()
+                if consumer=='myscoutee-base': project.spec['targets']=['angular','react']
                 with patch.object(project, 'npm') as install:
                     project.consume_upstream()
                     self.assertEqual(install.call_count, 2 if consumer == 'myscoutee-base' else 1)
@@ -511,8 +530,8 @@ class CandidateTests(unittest.TestCase):
 
     def test_application_consumes_the_exact_submodule_commit(self):
         for project, upstream, path, rejected in [
-                ('myscoutee-backend','myscoutee-server','server/app','myscoutee-base'),
-                ('myscoutee-backend','myscoutee-frontend','frontend','myscoutee-base')]:
+                ('myscoutee','myscoutee-backend','server/app','myscoutee-base'),
+                ('myscoutee','myscoutee-frontend','frontend','myscoutee-base')]:
             with self.subTest(project=project), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
                     'CI_PROJECT_DIR':directory, 'CI_PROJECT_NAME':project,
                     'LAB_SOURCE_BASE':'https://unused.invalid/group','LAB_UPSTREAM_PROJECT':upstream,
@@ -569,6 +588,7 @@ class CandidateTests(unittest.TestCase):
                 script.parent.mkdir(parents=True)
                 script.touch()
                 candidate=Project()
+                if project=='base': candidate.spec['targets']=['react']
                 lock=Path(directory)/'frontend/react/package-lock.json'
                 lock.parent.mkdir(parents=True)
                 pin={'version':'1.6.2-snapshot-react'}
@@ -607,7 +627,7 @@ class CandidateTests(unittest.TestCase):
                 self.assertEqual(candidate.release['version'],'1.5.3')
 
     def test_application_patch_initializes_own_versioned_environment(self):
-        for name,filename in [('myscoutee-backend','.env'),('myscoutee-template','.env.example')]:
+        for name,filename in [('myscoutee','.env'),('myscoutee-template','.env.example')]:
             with self.subTest(project=name), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
                 'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name,'CI_PIPELINE_ID':'151',
                 'LAB_SOURCE_BASE':'https://unused.invalid/group','CI_COMMIT_TITLE':'MSC-129: configuration'},clear=True):
@@ -627,7 +647,7 @@ class CandidateTests(unittest.TestCase):
 
     def test_signing_requires_a_built_deb(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
-            'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-backend'},clear=True):
+            'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee'},clear=True):
             candidate=Project(); candidate.release={'version':'2.0.0','delivery':'deb'}
             policy=candidate.root/'config/packaging/release-project.json'; policy.parent.mkdir(parents=True)
             policy.write_text(json.dumps({'packageName':'myscoutee'}))
@@ -636,7 +656,7 @@ class CandidateTests(unittest.TestCase):
             deb.assert_not_called(); command.assert_not_called()
 
     def test_application_packages_the_full_base_and_keeps_patches_partial(self):
-        for name in ('myscoutee-backend','myscoutee-template'):
+        for name in ('myscoutee','myscoutee-template'):
             for version,delivery in [('2.0.0','deb'),('1.6.0','deb'),('1.6.1','partial')]:
                 with self.subTest(project=name,version=version), tempfile.TemporaryDirectory() as directory, patch.dict(
                         os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name},clear=True):
@@ -698,7 +718,7 @@ class CandidateTests(unittest.TestCase):
                 self.assertFalse(any(p.startswith('.lab/') for p in tracked))
 
     def test_base_cannot_be_forced_through_partial_deploy(self):
-        for name in ('myscoutee-backend','myscoutee-template'):
+        for name in ('myscoutee','myscoutee-template'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(
                     os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name,
                                 'LAB_DEPLOY_FORMAT':'partial','LAB_TARGET':'netcup'},clear=True):
@@ -709,7 +729,7 @@ class CandidateTests(unittest.TestCase):
                 command.assert_not_called()
 
     def test_application_deb_uses_existing_images_and_checks_the_selected_file(self):
-        for name,package in [('myscoutee-backend','myscoutee'),('myscoutee-template','myscoutee-template')]:
+        for name,package in [('myscoutee','myscoutee'),('myscoutee-template','myscoutee-template')]:
             for language in ('go','rust','java'):
                 with self.subTest(project=name,language=language), tempfile.TemporaryDirectory() as directory, patch.dict(
                         os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name},clear=True):
@@ -748,7 +768,7 @@ class CandidateTests(unittest.TestCase):
             self.assertFalse((candidate.state/'published.json').exists())
 
     def test_partial_uses_product_service_mapping_and_existing_image_id(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-backend','LAB_TARGET':'vmware','LAB_DEPLOY_FORMAT':'partial','LAB_PARTIAL_SERVICES':'registry'},clear=True):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee','LAB_TARGET':'vmware','LAB_DEPLOY_FORMAT':'partial','LAB_PARTIAL_SERVICES':'registry'},clear=True):
             candidate=Project(); candidate.release={'version':'1.5.1','delivery':'partial'}
             policy=candidate.root/'config/packaging/release-project.json'; policy.parent.mkdir(parents=True)
             policy.write_text(json.dumps({'clientTools':{'services':[{'name':'registry','imageService':'registry-demo'},
@@ -796,7 +816,7 @@ class CandidateTests(unittest.TestCase):
 class NetcupDeploymentTests(unittest.TestCase):
     def test_local_application_state_and_runner_state_resolve_the_same_checkout(self):
         helper=Path(__file__).resolve().parents[1]/'scripts/remote.sh'
-        for name in ('myscoutee-backend','myscoutee-template'):
+        for name in ('myscoutee','myscoutee-template'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(
                     os.environ,{'CI_PROJECT_NAME':name},clear=True), patch.object(Path,'cwd',return_value=Path(directory)):
                 root=Path(directory).resolve()
@@ -814,7 +834,7 @@ class NetcupDeploymentTests(unittest.TestCase):
                     self.assertEqual(Path(resolved),root)
 
     def test_partial_uses_published_digests_without_local_docker(self):
-        for name in ('myscoutee-backend', 'myscoutee-template'):
+        for name in ('myscoutee', 'myscoutee-template'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(
                     os.environ, {'CI_PROJECT_DIR':directory, 'CI_PROJECT_NAME':name,
                                  'LAB_TARGET':'netcup', 'LAB_PARTIAL_SERVICES':'nginx',
@@ -825,7 +845,7 @@ class NetcupDeploymentTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'Publish this candidate'):
                     project.deploy()
                 (project.state/'published.json').write_text(json.dumps({'version':'1.6.2'}))
-                package='myscoutee' if name=='myscoutee-backend' else name
+                package = name
                 config=project.root/'config/packaging'
                 config.mkdir(parents=True)
                 policy={'packageName':package,

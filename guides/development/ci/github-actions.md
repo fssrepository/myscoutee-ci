@@ -46,7 +46,7 @@ published by merely creating a candidate.
 ## Explicit installation and configuration
 
 ```sh
-python3 scripts/install-github-actions.py ../ --project myscoutee-backend
+python3 scripts/install-github-actions.py ../ --project myscoutee
 # Review and commit the generated .github/workflows/laboratory.yml yourself.
 python3 scripts/configure.py --provider github --all-projects
 python3 scripts/configure.py --provider github --all-projects --apply

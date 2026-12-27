@@ -1,4 +1,4 @@
-name: Test and package the Go server
+name: Test and package the selected server
 on:
   workflow_call:
 
@@ -7,7 +7,23 @@ permissions:
   packages: write
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      language: ${{ steps.selection.outputs.language }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: config/ci
+          persist-credentials: false
+      - id: selection
+        run: |
+          language=$(jq -er '.matrix.server | select(. == "go" or . == "java" or . == "rust")' config/ci/project.json)
+          echo "language=$language" >> "$GITHUB_OUTPUT"
+
   server:
+    needs: plan
+    if: needs.plan.outputs.language == 'go'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     services:
@@ -28,7 +44,7 @@ jobs:
       cancel-in-progress: false
     env:
       PACKAGING: .lab/packaging
-      SERVER_LANGUAGE: go
+      SERVER_LANGUAGE: ${{ needs.plan.outputs.language }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -42,9 +58,7 @@ jobs:
       - id: base
         run: |
           set -euo pipefail
-          version=$(sed -nE 's|^\s*github.com/fssrepository/myscoutee-base/server/go v([0-9]+\.[0-9]+\.[0-9]+)-go$|\1|p' go/go.mod)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          echo "ref=refs/tags/v$version" >> "$GITHUB_OUTPUT"
+          echo "ref=$(bash .lab/library/scripts/go-server.sh --ref go)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: fssrepository/myscoutee-base
@@ -124,3 +138,37 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes "" server-package.json "$file" published-images.json
           fi
+
+
+  alternative:
+    needs: plan
+    if: needs.plan.outputs.language != 'go'
+    runs-on: ubuntu-24.04
+    env:
+      SERVER_LANGUAGE: ${{ needs.plan.outputs.language }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: project
+          persist-credentials: false
+      - id: base
+        run: echo "pin=$(jq -er '.base_snapshot | select(test("^[0-9a-f]{40}$"))' project/config/ci/project.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: fssrepository/myscoutee-base
+          ref: ${{ steps.base.outputs.pin }}
+          path: myscoutee-base
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        if: env.SERVER_LANGUAGE == 'java'
+        with:
+          distribution: temurin
+          java-version: '25'
+      - if: env.SERVER_LANGUAGE == 'java'
+        run: |
+          (cd myscoutee-base/server/java && ./gradlew --no-daemon publishRelease)
+          export MYSCOUTEE_BASE_REPOSITORY="file://$PWD/myscoutee-base/server/java/build/repository"
+          cd project/java && ./gradlew --no-daemon check bootJar
+      - if: env.SERVER_LANGUAGE == 'rust'
+        working-directory: project/rust
+        run: cargo test --locked && cargo build --locked --release

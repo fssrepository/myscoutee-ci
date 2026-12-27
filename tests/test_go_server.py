@@ -41,6 +41,8 @@ class GoServerBuild(unittest.TestCase):
                 env = dict(os.environ, GOPROXY='off', GOTOOLCHAIN='local')
                 env.pop('MYSCOUTEE_TEST_MONGO_PORT', None)
                 env.pop('MYSCOUTEE_TEST_REDIS_PORT', None)
+                subprocess.run(['bash', script, '--test', app, base], check=True, env=env)
+                self.assertFalse((app / 'build/libs/server').exists())
                 services = layout == 'checkout'
                 if services:
                     env.update(MYSCOUTEE_TEST_MONGO_PORT='1234', MYSCOUTEE_TEST_REDIS_PORT='5678')

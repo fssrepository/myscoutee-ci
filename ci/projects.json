@@ -40,7 +40,7 @@
     "type": "npm",
     "depends_on": [],
     "fixtures": [
-      "myscoutee-backend",
+      "myscoutee",
       "myscoutee-template",
       "myscoutee-registry"
     ],
@@ -112,18 +112,19 @@
       "myscoutee-components",
       "myscoutee-base"
     ],
-    "workspace_path": "myscoutee-backend/frontend",
+    "workspace_path": "myscoutee/frontend",
     "variables": {
       "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-frontend"
     },
     "release_notes": "guides/releases/v{version}.md",
-    "release_name": "MyScoutee Frontend"
+    "release_name": "MyScoutee Frontend",
+    "base_snapshot": "136c65ea35b9b75ce3ed2fcd8a2163fb825cae69"
   },
-  "myscoutee-backend": {
+  "myscoutee": {
     "type": "application",
     "depends_on": [
       "myscoutee-frontend",
-      "myscoutee-server",
+      "myscoutee-backend",
       "myscoutee-packaging",
       "myscoutee-nginx",
       "myscoutee-mcp",
@@ -141,20 +142,24 @@
       "netcup"
     ],
     "variables": {
-      "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-backend",
+      "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee",
       "LAB_KUBE_CONTEXT": "myscoutee/ci:backend-kvm",
       "LAB_KUBE_NAMESPACE": "myscoutee-backend",
       "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS": "1.6.0"
     },
     "release_notes": "guides/development/releases/v{version}.md",
-    "release_name": "MyScoutee Backend",
-    "server": "myscoutee-server"
+    "release_name": "MyScoutee",
+    "server": "myscoutee-backend",
+    "matrix": {
+      "server": "go",
+      "frontend": "angular",
+      "mobile": [
+        "android"
+      ]
+    }
   },
   "myscoutee-template": {
     "type": "application",
-    "frontend_snapshots": {
-      "base": "a348f45c3ce4211aa319363271a9c4dd1b3fc680"
-    },
     "depends_on": [
       "myscoutee-components",
       "myscoutee-base",
@@ -178,7 +183,15 @@
       "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS": "1.6.0"
     },
     "release_notes": "guides/releases/v{version}.md",
-    "release_name": "MyScoutee Template"
+    "release_name": "MyScoutee Template",
+    "matrix": {
+      "server": "go",
+      "frontend": "angular",
+      "mobile": [
+        "android"
+      ]
+    },
+    "base_snapshot": "136c65ea35b9b75ce3ed2fcd8a2163fb825cae69"
   },
   "myscoutee-client": {
     "type": "java-client",
@@ -258,15 +271,16 @@
     "release_notes": "guides/releases/v{version}.md",
     "release_name": "MyScoutee CI"
   },
-  "myscoutee-server": {
+  "myscoutee-backend": {
     "type": "source",
     "depends_on": [
       "myscoutee-base"
     ],
-    "workspace_path": "myscoutee-backend/server/app",
+    "workspace_path": "myscoutee/server/app",
     "variables": {
-      "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-server",
+      "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-backend",
       "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS": "1.6.0"
-    }
+    },
+    "base_snapshot": "136c65ea35b9b75ce3ed2fcd8a2163fb825cae69"
   }
 }

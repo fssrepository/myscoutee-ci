@@ -99,7 +99,7 @@ connection, then uses the same GraphQL mutation as the UI to associate the share
 agent. The REST binding endpoint accepts only agents owned by the application
 project, so it cannot associate the agent hosted in the shared CI project.
 For an already installed agent, apply only this configuration with
-`python3 scripts/kubernetes.py dashboard --project myscoutee/myscoutee-backend`.
+`python3 scripts/kubernetes.py dashboard --project myscoutee/myscoutee`.
 It prints the environment's dashboard URL;
 no agent, namespace or Kubernetes server address needs to be entered in the UI.
 Open **Operate → Environments → kvm → Kubernetes overview** in the application

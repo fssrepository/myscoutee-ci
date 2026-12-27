@@ -7,6 +7,16 @@ from catalog import read_catalog, order, consumers
 
 
 class CatalogTests(unittest.TestCase):
+    def test_shared_build_selects_only_the_union_of_application_targets(self):
+        projects=read_catalog()
+        selected=[]
+        for name in ('myscoutee','myscoutee-template'):
+            matrix=projects[name]['matrix']
+            selected.extend([matrix['server'],matrix['frontend'],*matrix['mobile']])
+        self.assertEqual(projects['myscoutee-base']['targets'],list(dict.fromkeys(selected)))
+        for owner in ('myscoutee-frontend','myscoutee-backend'):
+            self.assertEqual(projects[owner]['matrix'],projects['myscoutee']['matrix'])
+
     def test_all_projects_have_acyclic_release_dependencies(self):
         projects = read_catalog()
         result = order(projects)
@@ -24,7 +34,7 @@ class CatalogTests(unittest.TestCase):
         self.assertNotIn('myscoutee-template-frontend', projects)
         self.assertIn('myscoutee-components', chain)
         self.assertIn('myscoutee-frontend',consumers(projects,'myscoutee-base'))
-        self.assertNotIn('myscoutee-backend', chain)
+        self.assertNotIn('myscoutee', chain)
         self.assertNotIn('myscoutee-payment-simulator', chain)
         self.assertNotIn('myscoutee-registry', chain)
 
@@ -41,8 +51,8 @@ class CatalogTests(unittest.TestCase):
 
     def test_fixture_relationship_is_not_a_release_cycle(self):
         data = read_catalog()
-        self.assertIn('myscoutee-backend', data['myscoutee-packaging']['fixtures'])
-        self.assertLess(order(data).index('myscoutee-packaging'), order(data).index('myscoutee-backend'))
+        self.assertIn('myscoutee', data['myscoutee-packaging']['fixtures'])
+        self.assertLess(order(data).index('myscoutee-packaging'), order(data).index('myscoutee'))
 
     def test_components_release_triggers_both_frontends(self):
         self.assertEqual(consumers(read_catalog(),'myscoutee-components'), ['myscoutee-base','myscoutee-frontend','myscoutee-template'])

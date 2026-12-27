@@ -76,7 +76,7 @@ A completed-publication receipt permits merge retry without republishing.
 | myscoutee-mcp | Own Dockerfile | GHCR `myscoutee-mcp:<version>` |
 | myscoutee-registry | Own Dockerfile | GHCR `myscoutee-registry:<version>` |
 | myscoutee-payment-simulator | Own Dockerfile | GHCR `myscoutee-payment-simulator:<version>` |
-| myscoutee-backend | Own packaging image policy | GHCR product images with native version/suffix tags |
+| myscoutee | Own packaging image policy | GHCR product images with native version/suffix tags |
 | myscoutee-template | Own packaging image policy | GHCR template images with native version/suffix tags |
 | Both applications, KVM variant | Manual `package:kvm`, shared microservices tools | GHCR `<project>-kvm/<service>:<version>` if packaged before release |
 | Both frontends | Own prod/Pages bundle build | Archives; application nginx image embeds prod output |

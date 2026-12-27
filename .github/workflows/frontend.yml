@@ -2,9 +2,9 @@ name: Package a frontend release
 on:
   workflow_call:
     inputs:
-      android:
-        type: boolean
-        default: true
+      mobile_targets:
+        type: string
+        default: ''
       version:
         type: string
         default: '1.6.0'
@@ -21,8 +21,7 @@ permissions:
   packages: read
 
 env:
-  FRONTEND_FRAMEWORK: ${{ vars.FRONTEND_FRAMEWORK || 'angular' }}
-  FRONTEND_ANDROID: ${{ inputs.android }}
+  MOBILE_TARGETS: ${{ inputs.mobile_targets }}
   ANDROID_SIGN: ${{ github.ref_type == 'tag' && github.event_name == 'push' && vars.ANDROID_SIGN || 'false' }}
   MYSCOUTEE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version }}
 
@@ -55,6 +54,8 @@ jobs:
             echo "DELEGATED=true" >> "$GITHUB_ENV"
             exit 0
           fi
+          FRONTEND_FRAMEWORK="$(jq -er '.matrix.frontend' config/ci/project.json)"
+          echo "FRONTEND_FRAMEWORK=$FRONTEND_FRAMEWORK" >> "$GITHUB_ENV"
           [[ "$FRONTEND_FRAMEWORK" == angular || "$FRONTEND_FRAMEWORK" == react ]]
           if [[ -f "$FRONTEND_FRAMEWORK/package.json" ]]; then app=.; else app=frontend; fi
           test -f "$app/$FRONTEND_FRAMEWORK/package.json" || { echo "Missing $app/$FRONTEND_FRAMEWORK/package.json" >&2; exit 1; }
@@ -84,12 +85,16 @@ jobs:
           fi
           echo "version=$MYSCOUTEE_VERSION" >> "$GITHUB_OUTPUT"
           echo "revision=$(git -C "$APP" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          if [[ "$FRONTEND_ANDROID" == true ]]; then
-            echo 'targets=["web","android"]' >> "$GITHUB_OUTPUT"
-          else
-            echo 'targets=["web"]' >> "$GITHUB_OUTPUT"
-          fi
+          echo "targets=$(python3 .lab/library/scripts/frontend.py plan)" >> "$GITHUB_OUTPUT"
           python3 .lab/library/scripts/frontend.py build "${flags[@]}"
+          python3 .lab/library/scripts/frontend.py web "${flags[@]}"
+      - uses: actions/upload-artifact@v4
+        if: env.DELEGATED != 'true'
+        with:
+          name: package-web
+          path: build/packages/web/
+          if-no-files-found: error
+          retention-days: 1
       - uses: actions/upload-artifact@v4
         if: env.DELEGATED != 'true'
         with:
@@ -100,8 +105,8 @@ jobs:
 
   package:
     needs: build
-    if: needs.build.outputs.targets != ''
-    runs-on: ubuntu-24.04
+    if: needs.build.outputs.targets != '' && needs.build.outputs.targets != '[]'
+    runs-on: ${{ matrix.target == 'ios' && 'macos-15' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
@@ -116,21 +121,21 @@ jobs:
           name: web-input
           path: build/frontend
       - uses: actions/setup-java@v5
-        if: matrix.target == 'android'
+        if: matrix.target == 'android' || matrix.target == 'huawei'
         with:
           distribution: temurin
           java-version: '25'
       - name: Install Android SDK packages
-        if: matrix.target == 'android'
+        if: matrix.target == 'android' || matrix.target == 'huawei'
         run: |
           set -euo pipefail
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
       - env:
           NODE_AUTH_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.target }}
-          ANDROID_KEYSTORE_BASE64: ${{ matrix.target == 'android' && env.ANDROID_SIGN == 'true' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
-          ANDROID_PROPERTIES_BASE64: ${{ matrix.target == 'android' && env.ANDROID_SIGN == 'true' && secrets.ANDROID_PROPERTIES_BASE64 || '' }}
-          ANDROID_GOOGLE_SERVICES_BASE64: ${{ matrix.target == 'android' && needs.build.outputs.publish == 'true' && secrets.ANDROID_GOOGLE_SERVICES_BASE64 || '' }}
+          ANDROID_KEYSTORE_BASE64: ${{ matrix.target != 'ios' && env.ANDROID_SIGN == 'true' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
+          ANDROID_PROPERTIES_BASE64: ${{ matrix.target != 'ios' && env.ANDROID_SIGN == 'true' && secrets.ANDROID_PROPERTIES_BASE64 || '' }}
+          ANDROID_GOOGLE_SERVICES_BASE64: ${{ matrix.target != 'ios' && needs.build.outputs.publish == 'true' && secrets.ANDROID_GOOGLE_SERVICES_BASE64 || '' }}
           PUBLISH: ${{ needs.build.outputs.publish }}
         run: python3 .lab/library/scripts/frontend.py "$TARGET" ${PUBLISH:+--publish}
       - uses: actions/upload-artifact@v4
@@ -141,6 +146,9 @@ jobs:
 
   distribution:
     needs: [build, package]
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' &&
+          (needs.package.result == 'success' || needs.build.outputs.targets == '[]') }}
     runs-on: ubuntu-24.04
     steps:
       - *checkout
@@ -153,7 +161,7 @@ jobs:
       - env:
           PUBLISH: ${{ needs.build.outputs.publish }}
         run: |
-          for target in web android; do
+          for target in web android huawei ios; do
             if [[ -d "build/packages/package-$target" ]]; then mv "build/packages/package-$target" "build/packages/$target"; fi
           done
           python3 .lab/library/scripts/frontend.py collect ${PUBLISH:+--publish}
@@ -177,7 +185,7 @@ jobs:
           name: frontend-${{ needs.build.outputs.version }}
           path: build/distribution
       - name: Store the unsigned APK in the calling repository's GitHub Packages registry
-        if: inputs.android && env.ANDROID_SIGN == 'false'
+        if: contains(fromJSON(needs.build.outputs.targets), 'android') && env.ANDROID_SIGN == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           FRONTEND_REVISION: ${{ needs.build.outputs.revision }}

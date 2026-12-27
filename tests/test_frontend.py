@@ -46,6 +46,17 @@ class FrontendTests(unittest.TestCase):
         with patch.dict(os.environ, FRONTEND_FRAMEWORK='../mobile'), self.assertRaises(ValueError):
             app.framework()
 
+    def test_mobile_selection_is_independent_of_web_and_server(self):
+        for names in ([], ['android'], ['ios'], ['android','huawei','ios']):
+            config = app.ROOT / 'config/ci/project.json'
+            config.parent.mkdir(parents=True,exist_ok=True)
+            config.write_text(json.dumps({'matrix': {'server':'go','frontend':'angular','mobile':names}}))
+            self.assertEqual(app.mobile_targets(), names)
+            self.assertEqual(app.framework(), 'angular')
+        for invalid in ('android', ['ios','ios'], ['../web'], ['go']):
+            with patch.dict(os.environ,MOBILE_TARGETS=json.dumps(invalid)), self.assertRaises(ValueError):
+                app.mobile_targets()
+
     def test_unavailable_framework_does_not_build_angular(self):
         with patch.object(app, 'WEB', app.ROOT / 'react'), patch.object(app, 'command') as run:
             with self.assertRaisesRegex(ValueError, 'Missing frontend/react'):
@@ -208,7 +219,7 @@ class FrontendTests(unittest.TestCase):
         self.stage('web')
         with self.assertRaises(FileNotFoundError):
             self.stage('collect')
-        os.environ['FRONTEND_ANDROID'] = 'false'
+        os.environ['MOBILE_TARGETS'] = '[]'
         self.stage('collect')
         self.assertEqual(len(list(app.OUTPUT.iterdir())), 2)
         (app.ROOT / 'build/packages/web/frontend-1.6.0-web.tar.gz').write_bytes(b'changed')
