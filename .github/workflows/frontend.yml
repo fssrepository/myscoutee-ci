@@ -55,8 +55,8 @@ jobs:
             echo "DELEGATED=true" >> "$GITHUB_ENV"
             exit 0
           fi
-          if [[ -d angular ]]; then app=.; else app=frontend; fi
           [[ "$FRONTEND_FRAMEWORK" == angular || "$FRONTEND_FRAMEWORK" == react ]]
+          if [[ -f "$FRONTEND_FRAMEWORK/package.json" ]]; then app=.; else app=frontend; fi
           test -f "$app/$FRONTEND_FRAMEWORK/package.json" || { echo "Missing $app/$FRONTEND_FRAMEWORK/package.json" >&2; exit 1; }
           echo "APP=$app" >> "$GITHUB_ENV"
           version=${MYSCOUTEE_VERSION#v}
@@ -66,7 +66,7 @@ jobs:
         if: env.DELEGATED != 'true'
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
-          node-version-file: ${{ env.APP }}/angular/.nvmrc
+          node-version-file: ${{ env.APP }}/${{ env.FRONTEND_FRAMEWORK }}/.nvmrc
           registry-url: https://npm.pkg.github.com
           scope: '@fssrepository'
       - id: plan

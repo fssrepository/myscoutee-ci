@@ -22,8 +22,9 @@ def framework():
 
 
 ROOT = Path.cwd()
-APP = ROOT if (ROOT / 'angular/angular.json').exists() else ROOT / 'frontend'
-WEB = APP / framework()
+FRAMEWORK = framework()
+APP = ROOT if (ROOT / FRAMEWORK / 'package.json').is_file() else ROOT / 'frontend'
+WEB = APP / FRAMEWORK
 MOBILE = APP / 'mobile'
 OUTPUT = ROOT / 'build/distribution'
 STAGE = ROOT / 'build/frontend'
@@ -46,14 +47,24 @@ def install(path):
     command('npm', 'ci', '--prefer-offline', '--ignore-scripts', '--no-fund', '--no-audit', cwd=path)
 
 
-def snapshot(android):
-    """Until publication, build exact registry pins from their reviewed revisions."""
+def snapshot(android, candidate=None):
+    """Build the selected web workspace at its pinned revision without publishing it."""
     with tempfile.TemporaryDirectory() as name:
         base = Path(name)
+        revision = BASE
+        if candidate:
+            config = json.loads((ROOT / 'config/ci/project.json').read_text())
+            revision = config['frontend_snapshots']['base']
+            if not re.fullmatch(r'[0-9a-f]{40}', revision):
+                raise ValueError('Pin the Base snapshot to a Git commit')
         command('git', 'init', '-q', cwd=base)
-        command('git', 'fetch', '-q', '--depth=1', 'https://github.com/fssrepository/myscoutee-base.git', BASE, cwd=base)
-        command('git', 'checkout', '-q', '--detach', BASE, cwd=base)
-        if WEB.name == 'angular':
+        command('git', 'fetch', '-q', '--depth=1', 'https://github.com/fssrepository/myscoutee-base.git', revision, cwd=base)
+        command('git', 'checkout', '-q', '--detach', revision, cwd=base)
+        if candidate:
+            command('python3', 'config/packaging/packages.py', 'snapshot', WEB.name, cwd=base)
+            for archive in (base / 'build/snapshots').glob('*.tgz'):
+                copy_snapshot(archive)
+        elif WEB.name == 'angular':
             command('python3', '-c', 'from config.packaging.packages import cache_snapshot; cache_snapshot()', cwd=base)
         client = base / 'frontend' / WEB.name
         install(client)
@@ -63,12 +74,24 @@ def snapshot(android):
                                       '--pack-destination', base, cwd=directory, capture=True))[0]
             package = base / info['filename']
             if directory == client:
-                command('npm', 'cache', 'add', package)
+                if candidate and (info['version'] != candidate['version'] or info['integrity'] != candidate['integrity']):
+                    raise ValueError(f'Base candidate does not match the {WEB.name} lock')
+                if candidate:
+                    copy_snapshot(package)
+                else:
+                    command('npm', 'cache', 'add', package)
             else:
                 shutil.copyfile(package, STAGE / 'mobile.tgz')
 
 
-def web(version, android, publish):
+def copy_snapshot(archive):
+    destination = ROOT / 'build/snapshots'
+    destination.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(archive, destination / archive.name)
+
+
+def prepare_dependencies(android, publish):
+    """A plain release lock never needs a source checkout."""
     STAGE.mkdir(parents=True, exist_ok=True)
     if not (WEB / 'package-lock.json').is_file():
         raise ValueError(f'Missing frontend/{WEB.name}/package-lock.json')
@@ -76,11 +99,22 @@ def web(version, android, publish):
     components = deps.get('node_modules/@fssrepository/myscoutee-components')
     if WEB.name == 'angular' and not components:
         raise ValueError('Missing Angular Components lock')
-    pending = components and components['version'].endswith('-snapshot')
-    if pending and publish:
-        raise ValueError('Publish and lock the Components release before tagging the application')
-    if not publish and os.environ.get('CI') == 'true' and (pending or WEB.name == 'react'):
+    base = deps.get('node_modules/@fssrepository/myscoutee-base', {})
+    pins = [pin for pin in (components, base) if pin]
+    snapshots = [pin for pin in pins if '-snapshot-' in pin['version']]
+    legacy = components and components['version'].endswith('-snapshot')
+    if publish and any('-snapshot' in pin['version'] or pin.get('resolved', '').startswith('file:') for pin in pins):
+        raise ValueError('Publish and lock the frontend dependencies before tagging the application')
+    if snapshots:
+        if base not in snapshots or not all(pin['version'].endswith('-snapshot-' + WEB.name) for pin in snapshots):
+            raise ValueError('Snapshot and selected frontend must match')
+        snapshot(False, base)
+    elif not publish and os.environ.get('CI') == 'true' and (legacy or (WEB.name == 'react' and not components)):
         snapshot(android)
+
+
+def web(version, android, publish):
+    prepare_dependencies(android, publish)
     if publish and json.loads((WEB / 'package.json').read_text())['version'] != version:
         raise ValueError('Tag and frontend version must agree')
     install(WEB)
@@ -202,9 +236,12 @@ def publish_unsigned_apk():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stage', choices=['build', 'web', 'android', 'collect', 'publish-unsigned-apk'])
+    parser.add_argument('stage', choices=['snapshot', 'build', 'web', 'android', 'collect', 'publish-unsigned-apk'])
     parser.add_argument('--publish', action='store_true', help='Require stable dependencies and a matching release version')
     args = parser.parse_args()
+    if args.stage == 'snapshot':
+        prepare_dependencies(False, args.publish)
+        return
     if args.stage == 'publish-unsigned-apk':
         publish_unsigned_apk()
         return

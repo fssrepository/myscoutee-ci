@@ -106,6 +106,7 @@ class Project:
             os.environ['MYSCOUTEE_DIST_DIR'] = str(self.dist)
             if self.kind == 'application':
                 os.environ['MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS'] = package_base(self.release['version'])
+        self.component_matrix = self.kind == 'angular-library' and (self.root/'scripts/pack.mjs').is_file()
         if os.environ.get('LAB_NPMRC'):
             os.environ['NPM_CONFIG_USERCONFIG'] = os.environ['LAB_NPMRC']
         if os.environ.get('LAB_GRADLE_PROPERTIES'):
@@ -164,7 +165,11 @@ class Project:
         baseline = os.environ.get('LAB_BASE_VERSION')
         if not baseline and (self.root/'VERSION').exists(): baseline=(self.root/'VERSION').read_text().strip()
         package=self.root/(self.frontend_dir if self.kind=='frontend' else '.')/'package.json'
-        if not baseline and package.exists(): baseline=json.loads(package.read_text()).get('version')
+        source_version=json.loads(package.read_text()).get('version') if package.exists() else None
+        baseline_snapshot=source_version and source_version.endswith('-snapshot')
+        if not baseline: baseline=source_version
+        if self.component_matrix and baseline_snapshot and not os.environ.get('LAB_BASE_VERSION'):
+            baseline = baseline.removesuffix('-snapshot')
         tags = self.cmd('git','tag','--list','v*',capture=True).splitlines()
         stable = [t[1:] for t in tags if VERSION.fullmatch(t[1:])]
         if not baseline and stable: baseline=max(stable,key=lambda x:tuple(map(int,x.split('.'))))
@@ -173,7 +178,7 @@ class Project:
         level = release_kind(title) or os.environ.get('LAB_RELEASE_LEVEL','patch')
         # Application checkouts can already name the next patch so that the
         # frontend and KVM runtime report the same version before publication.
-        if (stable and level=='patch' and self.kind in ('frontend','application')
+        if (stable and level=='patch' and (self.kind in ('frontend','application') or self.component_matrix)
                 and not os.environ.get('LAB_BASE_VERSION')):
             tagged=plan('0.0.0',tags,'release: patch')
             if baseline==tagged['version']:
@@ -199,6 +204,8 @@ class Project:
         embedded=self.kind=='application' and not self.spec.get('frontend')
         for filename in ['package.json','package-lock.json']:
             path=(self.root/self.frontend_dir if embedded or self.kind=='frontend' else self.root)/filename
+            if self.component_matrix and baseline_snapshot:
+                continue
             if path.exists() and (embedded or self.kind in ('npm','angular-library','frontend')):
                 data=json.loads(path.read_text()); data['version']=self.release['version']
                 if '' in data.get('packages',{}): data['packages']['']['version']=self.release['version']
@@ -241,6 +248,8 @@ class Project:
 
     def dependencies(self):
         self.consume_upstream()
+        if self.kind in ('application','frontend') and self.spec.get('frontend_snapshots'):
+            self.cmd('python3',Path(__file__).with_name('frontend.py'),'snapshot')
         if self.base_matrix:
             # All matrix jobs must package the same versioned, clean revision.
             self.snapshot()
@@ -279,14 +288,21 @@ class Project:
             changed=False
             directories=('.',self.frontend_dir,'config/packaging','tests/e2e','tests/qa') if self.kind=='application' else ('.',)
             if self.kind=='frontend': directories=(self.frontend_dir,)
-            if self.kind=='java-base': directories=('frontend/angular',)
+            if self.kind=='java-base': directories=('frontend/angular','frontend/react')
             for directory in directories:
                 path=self.root/directory/'package.json'
                 if not path.exists(): continue
                 data=json.loads(path.read_text())
                 for section in ('dependencies','devDependencies','peerDependencies'):
                     if package in data.get(section,{}):
-                        data[section][package]=version; changed=True
+                        pin = version
+                        if event_type == 'angular-library':
+                            # Existing Angular consumers may still have the old unsuffixed pin.
+                            channel = Path(directory).name
+                            if channel in ('angular', 'react'):
+                                pin = version + '-' + channel
+                        data[section][package] = pin
+                        changed=True
                         path.write_text(json.dumps(data,indent=2)+'\n')
                         self.npm(directory,'install','--package-lock-only','--ignore-scripts','--no-audit','--no-fund')
             if not changed: raise ValueError('Upstream npm package is not declared by consumer')
@@ -302,6 +318,12 @@ class Project:
                         data=json.loads(manifest.read_text())
                         if package not in data[section]: raise ValueError('Missing Base dependency '+package)
                         data[section][package]=version+'-'+target
+                        components = '@fssrepository/myscoutee-components'
+                        if target in ('angular', 'react') and components in data[section]:
+                            # Base pins a specific Components release, which can differ from its own version.
+                            peers = json.loads(self.cmd('npm', 'view', package+'@'+data[section][package],
+                                'peerDependencies', '--json', cwd=manifest.parent, capture=True))
+                            data[section][components] = peers[components]
                         manifest.write_text(json.dumps(data,indent=2)+'\n')
                         self.npm(workspace,'install','--package-lock-only','--ignore-scripts','--no-audit','--no-fund')
             if self.kind=='frontend' or self.spec.get('server'): return
@@ -388,9 +410,35 @@ class Project:
             print('Source-release policy: no application runtime/test claim.')
         (self.state/'tests.json').write_text(json.dumps({'status':'passed','pipeline':self.release['pipeline']})+'\n')
 
+    def component_archives(self, published=False):
+        metadata = json.loads((self.root/'package.json').read_text())
+        package = metadata['name']
+        version_base = self.release['version']
+        if metadata.get('version','').endswith('-snapshot'):
+            if published:
+                raise ValueError('Cannot publish a Components snapshot')
+            version_base = metadata['version']
+        stem = package.removeprefix('@').replace('/', '-')
+        result = []
+        for target in ('react', 'angular'):
+            version = version_base + '-' + target
+            directory = self.dist if published else self.root/'build/packages'/target
+            archive = directory/(stem+'-'+version+'.tgz')
+            with tarfile.open(archive, 'r:gz') as tar:
+                info = json.load(tar.extractfile('package/package.json'))
+            if info['name'] != package or info['version'] != version or info.get('private'):
+                raise ValueError('Wrong Components package for '+target)
+            result.append((archive, package, version))
+        return result
+
     def build(self):
         version=self.release['version']
-        if self.kind=='angular-library':
+        if self.component_matrix:
+            if not os.environ.get('GITLAB_CI'):
+                self.npm('.', 'run', 'build:matrix')
+                self.npm('.', 'run', 'pack:matrix')
+            self.component_archives()
+        elif self.kind=='angular-library':
             self.npm('.','run','build')
             self.npm('.','run','prepare:release')
         elif self.kind=='frontend':
@@ -546,7 +594,10 @@ class Project:
         # Snapshot the precise version/dependency edits before archive creation.
         # It remains local until the manual release gate pushes its tag.
         self.snapshot()
-        if self.kind in ('npm','angular-library'):
+        if self.component_matrix:
+            for archive, _, _ in self.component_archives():
+                shutil.copyfile(archive, self.dist/archive.name)
+        elif self.kind in ('npm','angular-library'):
             self.cmd('npm','pack','./dist' if self.kind=='angular-library' else '.',
                      '--ignore-scripts','--pack-destination',self.dist)
         elif self.kind=='application':
@@ -560,7 +611,6 @@ class Project:
                 self.packaging_command('release','--','package-partial-release-data',str(self.dist/'partial-data'))
                 self.cmd('tar','-czf',self.dist/'partial-data.tar.gz','-C',self.dist,'partial-data')
         elif not self.base_matrix and self.kind in ('java-base','java-client','python-deb'):
-            import shutil
             patterns={'java-base':['server/java/build/releases/*'], 'java-client':['build/releases/*','build/distributions/*','build/libs/*.jar'], 'python-deb':['dist/*.deb']}[self.kind]
             for pattern in patterns:
                 for path in self.root.glob(pattern):
@@ -775,6 +825,23 @@ class Project:
         expected='sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
         if actual!=expected: raise ValueError('Published npm bytes differ from tested tarball')
 
+    def verify_frontend_release(self):
+        if self.base_matrix:
+            directories = ('frontend/angular', 'frontend/react')
+        elif self.kind in ('application', 'frontend') and not self.spec.get('frontend'):
+            directories = (self.frontend_dir,)
+        else:
+            return
+        for directory in directories:
+            lock = self.root/directory/'package-lock.json'
+            if not lock.exists():
+                continue
+            packages = json.loads(lock.read_text())['packages']
+            for name in ('base', 'components'):
+                pin = packages.get('node_modules/@fssrepository/myscoutee-' + name, {})
+                if '-snapshot' in pin.get('version', '') or pin.get('resolved', '').startswith('file:'):
+                    raise ValueError(f'Cannot release {directory} with a local {name} snapshot')
+
     def release_phase(self):
         if required('CI_COMMIT_BRANCH')!=required('CI_DEFAULT_BRANCH'):
             raise ValueError('Feature candidates cannot be released; merge into the default branch first')
@@ -784,6 +851,7 @@ class Project:
             # response. Retry only integration, never immutable package uploads.
             self.merge_release()
             return
+        self.verify_frontend_release()
         project_id=required('CI_PROJECT_ID')
         repository=required('LAB_GITHUB_REPOSITORY')
         required('GH_TOKEN')
@@ -805,7 +873,10 @@ class Project:
         if self.kind=='application' and (self.release['delivery']=='deb' or any(self.dist.glob('*.deb'))):
             self.sign_deb()
         elif self.kind=='application': required('LAB_SIGNING_KEY')
-        if self.kind in ('npm','angular-library'):
+        if self.component_matrix:
+            for archive, package, version in self.component_archives(published=True):
+                self.publish_npm_archive(archive, package, version)
+        elif self.kind in ('npm','angular-library'):
             archive=next(self.dist.glob('*.tgz'))
             package=json.loads((self.root/'package.json').read_text())['name']
             self.publish_npm_archive(archive,package,self.release['version'])
@@ -1017,6 +1088,10 @@ class Project:
             variables['LAB_UPSTREAM_IMAGE']=json.loads((self.dist/'published-images.json').read_text())['images'][0]['digest']
         receipt=[]
         for consumer in consumers(self.projects,self.name):
+            # A client with a pinned Base peer must receive both packages together
+            # from the matching Base release, never a partial upgrade.
+            if self.component_matrix and 'myscoutee-base' in self.projects[consumer]['depends_on']:
+                continue
             if os.environ.get('LAB_CI_PROVIDER')=='github':
                 repository=self.projects[consumer]['variables']['LAB_GITHUB_REPOSITORY']
                 payload=json.dumps({'event_type':'myscoutee-dependency-release','client_payload':variables})

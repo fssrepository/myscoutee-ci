@@ -1,5 +1,6 @@
 """Exercise real source transformations without builds or external writes."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -373,6 +374,97 @@ class CandidateTests(unittest.TestCase):
                 Project().consume_upstream()
                 self.assertEqual(versions.read_text(),'[versions]\nbase = "1.6.0-java"\n')
 
+    def test_component_archives_require_both_versions_and_reject_a_swapped_package(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee-components'}, clear=True):
+            root = Path(directory)
+            name = '@fssrepository/myscoutee-components'
+            (root/'package.json').write_text(json.dumps({'name': name}))
+            project = Project()
+            project.release = {'version': '1.6.2'}
+            archives = []
+            for target, version in [('angular', '1.6.2-angular'), ('react', '1.6.2-react')]:
+                output = root/'build/packages'/target
+                output.mkdir(parents=True)
+                path = output/('fssrepository-myscoutee-components-'+version+'.tgz')
+                payload = json.dumps({'name': name, 'version': version}).encode()
+                with tarfile.open(path, 'w:gz') as package:
+                    info = tarfile.TarInfo('package/package.json')
+                    info.size = len(payload)
+                    package.addfile(info, io.BytesIO(payload))
+                archives.append(path)
+                if target == 'angular':
+                    with self.assertRaises(FileNotFoundError):
+                        project.component_archives()
+            self.assertEqual([entry[2] for entry in project.component_archives()], ['1.6.2-react', '1.6.2-angular'])
+            shutil.copyfile(*archives)
+            with self.assertRaisesRegex(ValueError, 'Wrong Components package'):
+                project.component_archives()
+
+    def test_components_updates_keep_react_and_angular_pins_separate(self):
+        for consumer in ('myscoutee-base', 'myscoutee-template'):
+            package = '@fssrepository/myscoutee-components'
+            with self.subTest(consumer=consumer), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                    'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': consumer, 'FRONTEND_FRAMEWORK': 'react',
+                    'LAB_UPSTREAM_PROJECT': 'myscoutee-components', 'LAB_UPSTREAM_VERSION': '1.6.2',
+                    'LAB_UPSTREAM_PACKAGE': package}, clear=True):
+                section = 'peerDependencies' if consumer == 'myscoutee-base' else 'dependencies'
+                root = Path(directory)/'frontend'
+                for framework in ('angular', 'react'):
+                    (root/framework).mkdir(parents=True)
+                    (root/framework/'package.json').write_text(json.dumps({section: {package: '1.6.1-' + framework}}))
+                project = Project()
+                with patch.object(project, 'npm') as install:
+                    project.consume_upstream()
+                    self.assertEqual(install.call_count, 2 if consumer == 'myscoutee-base' else 1)
+                angular = '1.6.2-angular' if consumer == 'myscoutee-base' else '1.6.1-angular'
+                for framework, pin in [('angular', angular), ('react', '1.6.2-react')]:
+                    manifest = json.loads((root/framework/'package.json').read_text())
+                    self.assertEqual(manifest[section][package], pin)
+
+    def test_base_upgrade_applies_its_exact_components_peer_to_the_selected_frontend(self):
+        for consumer, folder, target in [('myscoutee-frontend', 'angular', 'angular'),
+                                          ('myscoutee-template', 'frontend/react', 'react')]:
+            with self.subTest(consumer=consumer), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                    'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': consumer, 'FRONTEND_FRAMEWORK': target,
+                    'LAB_UPSTREAM_PROJECT': 'myscoutee-base', 'LAB_UPSTREAM_VERSION': '1.7.0'}, clear=True):
+                project = Project()
+                web = Path(directory) / folder
+                web.mkdir(parents=True)
+                base = '@fssrepository/myscoutee-base'
+                components = '@fssrepository/myscoutee-components'
+                manifest = web / 'package.json'
+                manifest.write_text(json.dumps({'dependencies': {components: '1.6.1', base: '1.6.1-' + target}}))
+                mobile = web.parent / 'mobile'
+                mobile.mkdir()
+                (mobile/'package.json').write_text(json.dumps({'devDependencies': {base+'-mobile': '1.6.1-mobile'}}))
+                if consumer == 'myscoutee-template':
+                    versions = Path(directory)/'server/app/java/gradle/libs.versions.toml'
+                    versions.parent.mkdir(parents=True)
+                    versions.write_text('base = "1.6.1-java"\n')
+                peer = '1.6.2-' + target
+                with patch.object(project, 'cmd', return_value=json.dumps({components: peer})) as command:
+                    project.consume_upstream()
+                    command.assert_any_call('npm', 'view', base+'@1.7.0-'+target, 'peerDependencies', '--json',
+                                            cwd=web, capture=True)
+                self.assertEqual(json.loads(manifest.read_text())['dependencies'],
+                                 {base: '1.7.0-' + target, components: peer})
+
+    def test_components_matrix_notifies_base_before_its_peer_pinned_clients(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee-components', 'LAB_GROUP_PATH': 'lab',
+                'LAB_CI_PROVIDER': 'github'}, clear=True):
+            root = Path(directory)
+            (root/'scripts').mkdir()
+            (root/'scripts/pack.mjs').touch()
+            (root/'package.json').write_text('{"name":"@fssrepository/myscoutee-components"}')
+            project = Project()
+            (project.state/'published.json').write_text('{"version":"1.6.2","revision":"tested"}')
+            with patch.object(project, 'cmd') as command:
+                project.downstream()
+                command.assert_called_once()
+                self.assertIn('repos/fssrepository/myscoutee-base/dispatches', command.call_args.args)
+
     def test_angular_dependency_follows_base_release_without_a_template_gitlink(self):
         for name, folder in [('myscoutee-template','frontend/angular'), ('myscoutee-frontend','angular')]:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
@@ -417,6 +509,62 @@ class CandidateTests(unittest.TestCase):
                     os.environ['LAB_UPSTREAM_PROJECT']=rejected
                     with self.assertRaisesRegex(ValueError,'Unexpected upstream'):
                         candidate.consume_upstream()
+
+    def test_components_snapshot_plans_the_pending_patch(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
+                'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-components',
+                'CI_PIPELINE_ID':'152'},clear=True):
+            root=Path(directory)
+            (root/'scripts').mkdir()
+            (root/'scripts/pack.mjs').touch()
+            (root/'package.json').write_text('{"name":"@fssrepository/myscoutee-components","version":"1.6.2-snapshot"}')
+            candidate=Project()
+            def git(*args): subprocess.run(['git',*args],cwd=root,check=True,capture_output=True)
+            git('init','-q')
+            git('-c','user.name=Fixture','-c','user.email=fixture@localhost.invalid','commit','--allow-empty','-qm','baseline')
+            git('tag','v1.6.1')
+            candidate.prepare()
+            self.assertEqual(candidate.release['version'],'1.6.2')
+            self.assertEqual(json.loads((root/'package.json').read_text())['version'],'1.6.2-snapshot')
+            with self.assertRaisesRegex(ValueError,'Cannot publish'):
+                candidate.component_archives(published=True)
+
+    def test_template_prepares_selected_snapshot_before_install(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
+                'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-template',
+                'FRONTEND_FRAMEWORK':'react'},clear=True):
+            candidate=Project()
+            candidate.release={'version':'1.6.2','source':'a'*40}
+            lock=Path(directory)/'frontend/react/package-lock.json'
+            lock.parent.mkdir(parents=True)
+            lock.write_text('{}')
+            with patch.object(candidate,'cmd') as command:
+                candidate.dependencies()
+                first,second=command.call_args_list[:2]
+                self.assertEqual((first.args[1].name,first.args[2]),('frontend.py','snapshot'))
+                self.assertEqual(second.args[:4],('npm','--prefix','frontend/react','ci'))
+
+    def test_manual_release_rejects_snapshot_and_local_archive_in_web_locks(self):
+        for project,dep in (('base','components'),('template','base')):
+            with self.subTest(project=project), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
+                    'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-'+project,
+                    'FRONTEND_FRAMEWORK':'react','CI_COMMIT_BRANCH':'master','CI_DEFAULT_BRANCH':'master'},clear=True):
+                script=Path(directory)/'config/packaging/packages.py'
+                script.parent.mkdir(parents=True)
+                script.touch()
+                candidate=Project()
+                lock=Path(directory)/'frontend/react/package-lock.json'
+                lock.parent.mkdir(parents=True)
+                pin={'version':'1.6.2-snapshot-react'}
+                data={'packages':{'node_modules/@fssrepository/myscoutee-'+dep:pin}}
+                for version,url in [('1.6.2-snapshot-react',''),('1.6.2-react','file:../../build/snapshots/web.tgz')]:
+                    pin.update(version=version,resolved=url)
+                    lock.write_text(json.dumps(data))
+                    with patch.object(candidate,'verify_artifacts'), self.assertRaisesRegex(ValueError,'snapshot'):
+                        candidate.release_phase()
+                pin.update(resolved='https://registry.example/release.tgz')
+                lock.write_text(json.dumps(data))
+                candidate.verify_frontend_release()
 
     def test_prepared_patch_is_not_incremented_twice_before_tagging(self):
         for name in ('myscoutee-template','myscoutee-frontend'):

@@ -64,6 +64,42 @@ class FrontendTests(unittest.TestCase):
             snapshot.assert_called_once_with(True)
             run.assert_any_call('npm', 'run', 'build:prod', cwd=react)
 
+    def test_snapshot_is_local_to_the_selected_framework_and_rejected_on_release(self):
+        for framework in ('angular', 'react'):
+            web = app.ROOT / framework
+            web.mkdir(exist_ok=True)
+            version = '2.0.0-snapshot-' + framework
+            packages = {'node_modules/@fssrepository/myscoutee-' + lib: {'version': version, 'integrity': lib}
+                        for lib in ('base', 'components')}
+            lock = web / 'package-lock.json'
+            lock.write_text(json.dumps({'packages': packages}))
+            with self.subTest(framework=framework), patch.object(app, 'WEB', web), patch.object(app, 'snapshot') as snapshot:
+                app.prepare_dependencies(True, False)
+                snapshot.assert_called_once_with(False, packages['node_modules/@fssrepository/myscoutee-base'])
+                snapshot.reset_mock()
+                with self.assertRaisesRegex(ValueError, 'Publish and lock'):
+                    app.prepare_dependencies(True, True)
+                packages['node_modules/@fssrepository/myscoutee-components']['version'] = '2.0.0-snapshot-other'
+                lock.write_text(json.dumps({'packages': packages}))
+                with self.assertRaisesRegex(ValueError, 'must match'):
+                    app.prepare_dependencies(False, False)
+                snapshot.assert_not_called()
+
+    def test_released_frontend_pins_do_not_fetch_the_old_base_snapshot(self):
+        for framework in ('react', 'angular'):
+            with self.subTest(framework=framework):
+                web = app.ROOT / framework
+                (web / 'prod').mkdir(parents=True)
+                name = 'node_modules/@fssrepository/myscoutee-components'
+                packages = {name: {'version': '1.6.2-' + framework}}
+                (web / 'package-lock.json').write_text(json.dumps({'packages': packages}))
+                (web / 'prod/app-version.json').write_text('{"version":"1.6.2"}')
+                with patch.object(app, 'WEB', web), patch.dict(os.environ, CI='true'), \
+                        patch.object(app, 'snapshot') as snapshot, patch.object(app, 'command') as run:
+                    app.web('1.6.2', False, False)
+                    snapshot.assert_not_called()
+                    run.assert_any_call('npm', 'run', 'build:prod', cwd=web)
+
     def android_outputs(self, signed=False, web=b'test'):
         suffix = '' if signed else '-unsigned'
         root = app.MOBILE / 'android/app/build/outputs'

@@ -65,6 +65,24 @@ base:package:
   script:
     - python3 config/packaging/packages.py build "$BASE_TARGET"
 
+components:package:
+  stage: packages
+  interruptible: true
+  rules:
+    - if: '$CI_PROJECT_NAME == "myscoutee-components"'
+      exists: [scripts/pack.mjs]
+  parallel:
+    matrix:
+      - UI_TARGET: [angular, react]
+  script:
+    - npm run build -w "packages/$UI_TARGET"
+    - if [ "$UI_TARGET" = angular ]; then npm run prepare:release -w packages/angular; fi
+    - npm test -w "packages/$UI_TARGET"
+    - node scripts/pack.mjs "$UI_TARGET"
+  artifacts:
+    paths: [build/packages/$UI_TARGET/]
+    expire_in: 1 day
+
 test:
   stage: test
   when: manual
