@@ -20,7 +20,7 @@ in `ci/projects.json` includes `netcup`.
 | Automatic `build` (build + local storage) | Candidate steps for all non-DEB recipes |
 | Manual admin-client `build` | `workflow_dispatch`, action `build`, existing candidate ID |
 | Optional tests | `workflow_dispatch`, action `test` |
-| Full DEB / KVM image assembly | Manual `deb` / `kvm` actions |
+| Full DEB / KVM image assembly | Automatic DEB on x.y.0, manual `deb` for patches and `kvm` for KVM images |
 | Manual release / publish | Manual `release`, then automatic downstream dispatch |
 | Consumer release dependency | `myscoutee-dependency-release` event with immutable input metadata |
 | VMware / KVM / monolith / Netcup deploy | Manual `deploy`, target selector; no release prerequisite |
@@ -76,17 +76,26 @@ only dispatch, not downstream pipeline success.
 References: [workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax),
 [repository events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#repository_dispatch).
 
-## Web and API partial releases
+## Tagged application releases
 
-The separate [partial release workflow](../../../.github/workflows/partial.yml)
+The [application release workflow](../../../.github/workflows/partial.yml)
 runs on a GitHub-hosted Linux runner. The backend and template each pin this
 workflow and invoke it manually from master. Enter the version without the
 leading v. The corresponding tag must point to the exact master commit.
 
-The job uses the product's locked packaging tools and frontend submodule. It
-runs the push routing tests, builds only server and nginx, and
-verifies the images by pulling them back from GHCR. The result includes
-published-images.json, app-version.json and the client tools archive.
+For `x.y.0`, the workflow uses the product's locked packaging tools, verifies
+the tagged web and server inputs, and bundles all managed images. The release
+job verifies the tag and checksum, then attaches the DEB and its SHA-256 file
+to the GitHub release. Existing assets are preserved. Installation still
+requires a signed release manifest from the trusted signing host.
+
+For a patch, the selected images and client tools follow the partial update
+flow. The server and application image labels use the same `x.y.0` base.
+Deployment accepts that base in any supported server language. When the
+installed DEB is older, the deployer checks each selected service before
+backup or migration. Its running image must match a completed partial update
+on the same major and minor version as the target. For example, the original
+`1.6.1` hotfix allows `1.6.2` without listing `1.5.0` on new images.
 
 Set `GHCR_TOKEN` in the product repository's `ghcr-publish` environment.
 Restrict that environment to the master branch. Pass only this named secret
@@ -97,6 +106,9 @@ reads dependencies only. A missing publishing token stops the job.
 
 The trusted deployment host verifies the release and signs the partial inventory
 before running scripts/deploy.sh and scripts/verify-remote.sh for Netcup.
+For local runs, create each candidate under the application's `.local/deploy/`
+and pass the same candidate directory to both scripts. The local adapter uses
+`.local/deploy/lab`. Isolated CI workspaces keep their existing `.lab` paths.
 Keep SSH credentials and release signing keys on that host. This path leaves
 the GitLab laboratory scheduler and the installed Debian package unchanged.
 

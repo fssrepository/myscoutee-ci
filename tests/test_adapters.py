@@ -459,8 +459,9 @@ class CandidateTests(unittest.TestCase):
                 self.assertEqual(candidate.release['delivery'],'partial')
                 self.assertEqual(source.read_text(),'MYSCOUTEE_VERSION=1.5.1\nPROJECT='+name+'\n')
                 self.assertEqual((root/'server/.env').read_text(),source.read_text())
+                self.assertEqual((root/'server/.env.secrets').read_bytes(),b'')
 
-    def test_full_deb_publish_requires_separate_manual_packaging(self):
+    def test_signing_requires_a_built_deb(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
             'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-backend'},clear=True):
             candidate=Project(); candidate.release={'version':'2.0.0','delivery':'deb'}
@@ -470,13 +471,21 @@ class CandidateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'manual package:deb'): candidate.sign_deb()
             deb.assert_not_called(); command.assert_not_called()
 
-    def test_automatic_application_package_never_builds_deb(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
-            'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-backend'},clear=True):
-            candidate=Project(); candidate.release={'version':'2.0.0','delivery':'deb'}
-            with patch.object(candidate,'snapshot'), patch.object(candidate,'record_artifacts'), patch.object(candidate,'deb') as deb, patch.object(candidate,'packaging_command') as command:
-                candidate.package()
-            command.assert_called_once_with('client-tools'); deb.assert_not_called()
+    def test_application_packages_the_full_base_and_keeps_patches_partial(self):
+        for name in ('myscoutee-backend','myscoutee-template'):
+            for version,delivery in [('2.0.0','deb'),('1.6.0','deb'),('1.6.1','partial')]:
+                with self.subTest(project=name,version=version), tempfile.TemporaryDirectory() as directory, patch.dict(
+                        os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name},clear=True):
+                    candidate=Project()
+                    candidate.release={'version':version,'delivery':delivery}
+                    with patch.object(candidate,'snapshot'), patch.object(candidate,'deb') as deb, patch.object(candidate,'packaging_command') as command:
+                        candidate.package()
+                    if delivery=='deb':
+                        deb.assert_called_once_with()
+                        command.assert_not_called()
+                    else:
+                        command.assert_called_once_with('client-tools')
+                        deb.assert_not_called()
 
     @unittest.skipUnless(shutil.which('git'), 'Git archive integration runs on the native group runner')
     def test_source_archive_contains_candidate_version_not_old_head(self):
@@ -523,6 +532,48 @@ class CandidateTests(unittest.TestCase):
                 self.assertNotIn('docs/new.js', tracked)
                 self.assertNotIn('docs/keys/private.json', tracked)
                 self.assertFalse(any(p.startswith('.lab/') for p in tracked))
+
+    def test_base_cannot_be_forced_through_partial_deploy(self):
+        for name in ('myscoutee-backend','myscoutee-template'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(
+                    os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name,
+                                'LAB_DEPLOY_FORMAT':'partial','LAB_TARGET':'netcup'},clear=True):
+                candidate=Project()
+                candidate.release={'version':'1.6.0','delivery':'deb'}
+                with patch.object(candidate,'cmd') as command, self.assertRaisesRegex(ValueError,'full DEB'):
+                    candidate.deploy()
+                command.assert_not_called()
+
+    def test_application_deb_uses_existing_images_and_checks_the_selected_file(self):
+        for name,package in [('myscoutee-backend','myscoutee'),('myscoutee-template','myscoutee-template')]:
+            for language in ('go','rust','java'):
+                with self.subTest(project=name,language=language), tempfile.TemporaryDirectory() as directory, patch.dict(
+                        os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name},clear=True):
+                    candidate=Project()
+                    candidate.plan_file.write_text(json.dumps({'version':'1.7.0','delivery':'deb'}))
+                    os.environ['MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS']='1.5.0'
+                    candidate=Project()
+                    self.assertEqual(os.environ['MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS'],'1.7.0')
+                    policy=candidate.root/'config/packaging/release-project.json'
+                    policy.parent.mkdir(parents=True)
+                    policy.write_text(json.dumps({'packageName':package}))
+                    file=candidate.dist/f'{package}_1.7.0-{language}_amd64.deb'
+                    checksum=file.with_suffix('.deb.sha256')
+                    def build(*args,env):
+                        self.assertEqual(args,('npm','--prefix','config/packaging','run','release','--','build-debian-release'))
+                        self.assertEqual(env['BUILD_ARTIFACTS'],'false')
+                        file.write_bytes(b'package')
+                        checksum.write_text(f'{digest(file)}  {file.name}\n')
+                    with patch.object(candidate,'snapshot'), patch.object(candidate,'server_suffix',return_value='-'+language), \
+                            patch.object(candidate,'cmd',side_effect=build) as command:
+                        candidate.package()
+                        self.assertEqual(candidate.github_release_assets(),[file,checksum])
+                        candidate.deb()
+                        command.assert_called_once()
+                        checksum.write_text(f'{digest(file)}  another.deb\n')
+                        candidate.record_artifacts()
+                        with self.assertRaisesRegex(ValueError,'checksum'):
+                            candidate.deb()
 
     def test_unpublished_vmware_candidate_deploys_without_release(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-template','LAB_TARGET':'vmware','LAB_DEPLOY_FORMAT':'deb'},clear=True):
@@ -579,6 +630,25 @@ class CandidateTests(unittest.TestCase):
 
 
 class NetcupDeploymentTests(unittest.TestCase):
+    def test_local_application_state_and_runner_state_resolve_the_same_checkout(self):
+        helper=Path(__file__).resolve().parents[1]/'scripts/remote.sh'
+        for name in ('myscoutee-backend','myscoutee-template'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(
+                    os.environ,{'CI_PROJECT_NAME':name},clear=True), patch.object(Path,'cwd',return_value=Path(directory)):
+                root=Path(directory).resolve()
+                local=Project()
+                self.assertEqual(local.state,root/'.local/deploy/lab')
+                self.assertFalse((root/'.lab').exists())
+                os.environ['CI_PROJECT_DIR']=directory
+                self.assertEqual(Project().state,local.state)
+                for runner in ({'GITHUB_ACTIONS':'true'},{'GITLAB_CI':'true'}):
+                    with patch.dict(os.environ,runner):
+                        self.assertEqual(Project().state,root/'.lab')
+                for path in (local.state,root/'.local/deploy/msc143-deploy-1234',root/'.lab'):
+                    resolved=subprocess.check_output(['bash','-ec','source "$1"; candidate_project_root "$2"',
+                                                      '_',helper,path],text=True).strip()
+                    self.assertEqual(Path(resolved),root)
+
     def test_partial_uses_published_digests_without_local_docker(self):
         for name in ('myscoutee-backend', 'myscoutee-template'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(
@@ -586,28 +656,50 @@ class NetcupDeploymentTests(unittest.TestCase):
                                  'LAB_TARGET':'netcup', 'LAB_PARTIAL_SERVICES':'nginx',
                                  'GITHUB_REPOSITORY_OWNER':'example','CI_PIPELINE_ID':'12'},clear=True):
                 project=Project()
-                project.release={'version':'1.5.1','delivery':'partial'}
+                project.release={'version':'1.6.2','delivery':'partial'}
                 project.plan_file.write_text(json.dumps(project.release))
                 with self.assertRaisesRegex(ValueError,'Publish this candidate'):
                     project.deploy()
-                (project.state/'published.json').write_text(json.dumps({'version':'1.5.1'}))
+                (project.state/'published.json').write_text(json.dumps({'version':'1.6.2'}))
                 package='myscoutee' if name=='myscoutee-backend' else name
                 config=project.root/'config/packaging'
                 config.mkdir(parents=True)
                 policy={'packageName':package,
-                        'clientTools':{'services':[{'name':'nginx','imageService':'web'}]},
+                        'clientTools':{'services':[{'name':'nginx','imageService':'web'}],
+                                       'stateDirectory':'/var/lib/'+package,'serverDirectory':'/opt/'+package+'/server'},
                         'images':[{'service':'web','repository':package+'-nginx','tagSuffix':'prod'}]}
                 (config/'release-project.json').write_text(json.dumps(policy))
+                lib=project.packaging/'release/lib'
+                lib.mkdir(parents=True)
+                (lib/'release-config.sh').write_text('release_backend_language() { echo "${SERVER_LANGUAGE:-go}"; }\n')
+                (lib/'release-project.sh').write_text("""
+release_project_suffix() { printf -- "-%s" "$RELEASE_PROJECT_LANGUAGE"; }
+release_project_parse_deb() {
+  [[ "$1" == 1.5.0 || "$1" == *-go || "$1" == *-java || "$1" == *-rust ]] || return 1
+  RELEASE_PRODUCT_VERSION="${1%-*}"
+}
+""")
                 tools=project.packaging/'client-tools'
                 tools.mkdir(parents=True)
+                (tools/'client-project.sh').write_text("""
+release_project_client_service() { echo "$1"; }
+release_project_patch_probe() {
+  echo 'echo "check $*" >> calls
+  [[ "$1" == 1.6.2 && "$2" == 1.5.0 && "$3" == nginx && "${APPLIED_PATCH:-}" == yes ]]'
+}
+""")
                 (tools/'remote-transport.sh').write_text("""
 remote_transport_setup() { :; }
 remote_transport_cleanup() { :; }
 remote_transport_scp() { echo "scp $*" >> calls; }
 remote_transport_run() { echo "run $*" >> calls; }
 remote_transport_run_root() {
+  if [[ "$1" == bash && "$2" == -ec ]]; then "$@"; return; fi
   echo "root $*" >> calls
-  if [[ "$1" == dpkg-query ]]; then echo "${STATUS:-installed}"; fi
+  if [[ "$1" == dpkg-query ]]; then
+    [[ "$3" == '-f=${db:Status-Status} ${Version}' ]] || return 1
+    echo "${STATUS:-installed} ${INSTALLED:-1.6.0-go}"
+  fi
 }
 """)
                 install=project.state/'install.env'
@@ -620,15 +712,16 @@ remote_transport_run_root() {
                 os.environ.update(LAB_INSTALL_CONFIG=str(install),LAB_SIGNING_KEY=str(private),
                     LAB_TRUSTED_PUBLIC_KEY=str(public),
                     LAB_TRUSTED_KEY_FINGERPRINT='sha256:'+hashlib.sha256(der).hexdigest())
-                (project.dist/(package+'-client-tools_1.5.1.tar.gz')).write_bytes(b'tools')
+                (project.dist/(package+'-client-tools_1.6.2.tar.gz')).write_bytes(b'tools')
+                (project.dist/'partial-data.tar.gz').write_bytes(b'migration data')
                 source='ghcr.io/example/'+package+'-nginx'
                 pinned=source+'@sha256:'+'f'*64
-                item={'service':'web','reference':source+':1.5.1-prod','digest':pinned}
+                item={'service':'web','reference':source+':1.6.2-prod','digest':pinned}
                 inventory=project.dist/'published-images.json'
                 calls=project.root/'calls'
                 for ref in (source+':latest',pinned.replace('example/','elsewhere/'),pinned):
                     item['digest']=ref
-                    inventory.write_text(json.dumps({'version':'1.5.1','images':[item]}))
+                    inventory.write_text(json.dumps({'version':'1.6.2','images':[item]}))
                     project.seal_partial()
                     if ref!=pinned:
                         with self.assertRaises(subprocess.CalledProcessError):project.deploy()
@@ -638,6 +731,24 @@ remote_transport_run_root() {
                     with self.assertRaises(subprocess.CalledProcessError):project.deploy()
                     self.assertNotIn('backup-production.sh',calls.read_text())
                 calls.unlink()
+                for installed in ('1.5.0','1.6.0-bad','1.6.0','1.7.0-go'):
+                    with patch.dict(os.environ,{'INSTALLED':installed,'LAB_PARTIAL_DATA':'true'}):
+                        with self.assertRaises(subprocess.CalledProcessError):project.deploy()
+                        self.assertNotIn('backup-production.sh',calls.read_text())
+                        self.assertNotIn('stop ',calls.read_text())
+                        self.assertNotIn('scp ',calls.read_text())
+                    calls.unlink()
+                with patch.dict(os.environ,{'INSTALLED':'1.5.0','APPLIED_PATCH':'yes'}):
+                    project.deploy()
+                log=calls.read_text()
+                check=f'check 1.6.2 1.5.0 nginx /var/lib/{package} /opt/{package}/server'
+                self.assertLess(log.index(check),log.index('backup-production.sh'))
+                self.assertIn('install-temporary-image.sh install nginx '+pinned,log)
+                calls.unlink()
+                for installed,language in [('1.6.0-rust','go'),('1.6.0-go','rust'),('1.6.0-java','go')]:
+                    with patch.dict(os.environ,{'SERVER_LANGUAGE':language,'INSTALLED':installed}):
+                        project.deploy()
+                    calls.unlink()
                 project.deploy()
                 self.assertIn('install-temporary-image.sh install nginx '+pinned,calls.read_text())
                 self.assertNotIn('partial-images.tar',calls.read_text())

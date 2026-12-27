@@ -19,7 +19,7 @@ import urllib.request
 from catalog import read_catalog, consumers
 from frontend import framework
 from release_inputs import stage_inputs, external_owners
-from version import plan, VERSION, release_kind
+from version import plan, VERSION, release_kind, package_base
 import terraform_module
 
 
@@ -93,8 +93,10 @@ class Project:
         elif self.kind=='frontend':
             self.frontend_dir=framework()
         self.state = self.root/'.lab'
+        if self.kind=='application' and not (os.environ.get('GITLAB_CI') or os.environ.get('GITHUB_ACTIONS')):
+            self.state = self.root/'.local/deploy/lab'
         self.dist = self.state/'dist'
-        self.state.mkdir(exist_ok=True)
+        self.state.mkdir(parents=True,exist_ok=True,mode=0o700)
         self.dist.mkdir(exist_ok=True)
         self.plan_file = self.state/'plan.json'
         self.release = json.loads(self.plan_file.read_text()) if self.plan_file.exists() else None
@@ -102,6 +104,8 @@ class Project:
         if self.release:
             os.environ['MYSCOUTEE_VERSION'] = self.release['version']
             os.environ['MYSCOUTEE_DIST_DIR'] = str(self.dist)
+            if self.kind == 'application':
+                os.environ['MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS'] = package_base(self.release['version'])
         if os.environ.get('LAB_NPMRC'):
             os.environ['NPM_CONFIG_USERCONFIG'] = os.environ['LAB_NPMRC']
         if os.environ.get('LAB_GRADLE_PROPERTIES'):
@@ -151,11 +155,11 @@ class Project:
         self.cmd('git','-c','credential.helper=','submodule','update','--init','--recursive',cwd=root)
 
     def prepare(self):
-        # Pipeline trees are isolated; .lab never becomes a release source file.
+        # Keep the candidate's working files out of the release source.
         exclude = Path(self.cmd('git','rev-parse','--git-path','info/exclude',capture=True))
         if not exclude.is_absolute(): exclude = self.root/exclude
         exclude.parent.mkdir(parents=True,exist_ok=True)
-        with exclude.open('a') as stream: stream.write('\n/.lab/\n')
+        with exclude.open('a') as stream: stream.write(f'\n/{self.state.relative_to(self.root)}/\n')
         self.checkout_submodules(self.root, self.spec)
         baseline = os.environ.get('LAB_BASE_VERSION')
         if not baseline and (self.root/'VERSION').exists(): baseline=(self.root/'VERSION').read_text().strip()
@@ -214,6 +218,10 @@ class Project:
             if count!=1: raise ValueError('Expected one application version owner in server/.env')
             source.write_text(value)
             path.write_text(value)
+            # Compose requires the env_file even in a clean build without operator secrets.
+            secrets=path.with_name('.env.secrets')
+            if not secrets.exists():
+                secrets.touch(mode=0o600,exist_ok=False)
         print(json.dumps(self.release,indent=2))
 
     def fixtures(self):
@@ -542,6 +550,11 @@ class Project:
             self.cmd('npm','pack','./dist' if self.kind=='angular-library' else '.',
                      '--ignore-scripts','--pack-destination',self.dist)
         elif self.kind=='application':
+            if self.release['delivery']=='deb':
+                # The full package recipe also builds the matching client tools.
+                self.record_artifacts()
+                self.deb()
+                return
             self.packaging_command('client-tools')
             if os.environ.get('LAB_PARTIAL_DATA')=='true':
                 self.packaging_command('release','--','package-partial-release-data',str(self.dist/'partial-data'))
@@ -632,8 +645,11 @@ class Project:
         policy=json.loads((self.root/'config/packaging/release-project.json').read_text())
         deb=self.dist/self.deb_name(policy['packageName'], self.server_suffix())
         if not deb.exists():
-            self.cmd('npm','--prefix','config/packaging','run','release','--','package-production',
+            self.cmd('npm','--prefix','config/packaging','run','release','--','build-debian-release',
                      env=dict(os.environ,BUILD_ARTIFACTS='false'))
+        checksum=deb.with_suffix('.deb.sha256')
+        if checksum.read_text().strip()!=f'{digest(deb)}  {deb.name}':
+            raise ValueError('Debian package checksum does not match the selected release')
         self.record_artifacts()
 
     def sign_deb(self):
@@ -1019,7 +1035,9 @@ class Project:
     def deploy(self):
         if self.kind!='application': raise ValueError('This product has no application deployment')
         target=required('LAB_TARGET')
-        delivery=os.environ.get('LAB_DEPLOY_FORMAT',self.release['delivery'])
+        delivery=os.environ.get('LAB_DEPLOY_FORMAT') or self.release['delivery']
+        if delivery=='partial' and self.release['version']==package_base(self.release['version']):
+            raise ValueError('An x.y.0 application release requires a full DEB')
         remote_images=target=='netcup' and delivery=='partial'
         if remote_images:
             receipt=self.state/'published.json'

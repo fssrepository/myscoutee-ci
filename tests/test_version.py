@@ -9,10 +9,24 @@ spec.loader.exec_module(version)
 
 class VersionTests(unittest.TestCase):
     def test_release_levels_and_delivery(self):
-        for kind, expected, delivery in [('major', '2.0.0', 'deb'), ('minor', '1.6.0', 'partial'), ('patch', '1.5.1', 'partial')]:
+        for kind, expected, delivery in [('major', '2.0.0', 'deb'), ('minor', '1.6.0', 'deb'), ('patch', '1.5.1', 'partial')]:
             with self.subTest(kind=kind):
                 actual = version.plan('1.5.0', [], 'release: '+kind)
                 self.assertEqual((actual['version'], actual['delivery']), (expected, delivery))
+
+    def test_patch_requires_its_own_debian_base(self):
+        for release, base in [('1.6.0','1.6.0'), ('1.6.1','1.6.0'), ('1.10.17','1.10.0'), ('2.0.2','2.0.0')]:
+            with self.subTest(release=release):
+                self.assertEqual(version.package_base(release),base)
+        with self.assertRaises(ValueError):
+            version.package_base('1.6.1-go')
+
+    def test_follow_up_patch_keeps_the_minor_release_line(self):
+        for previous, release in [('1.5.1','1.5.2'), ('1.6.1','1.6.2'), ('2.10.9','2.10.10')]:
+            with self.subTest(previous=previous):
+                result = version.plan('1.5.0', ['v'+previous], 'release: patch')
+                self.assertEqual(result, dict(previous=previous, version=release, kind='patch', delivery='partial'))
+                self.assertEqual(version.package_base(release), version.package_base(previous))
 
     def test_uses_numeric_latest_release_and_ignores_qa(self):
         self.assertEqual(version.plan('1.5.0', ['v1.9.0', 'v1.10.4', 'v2.0.0-qa.1', 'other'], 'release: patch fix')['version'], '1.10.5')

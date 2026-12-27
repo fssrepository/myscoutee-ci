@@ -4,7 +4,8 @@ set -euo pipefail
 umask 077
 state="$(realpath -- "${1:?Pipeline state directory required}")"
 scripts="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-root="$(dirname -- "$state")"
+source "$scripts/remote.sh"
+root="$(candidate_project_root "$state")"
 cd "$root"
 target="${LAB_TARGET:?Select kvm, vmware, monolith or netcup}"
 case "$target" in kvm|vmware|monolith|netcup) ;; *) exit 2;; esac
@@ -44,6 +45,8 @@ else
     variant="$(release_project_suffix "$version")"
   fi
   if [[ "$delivery" == partial ]]; then
+    base="$(python3 "$scripts/version.py" "$version")"
+    [[ "$version" != "$base" ]] || { echo 'An x.y.0 release requires a full DEB.' >&2; exit 1; }
     # Partial rollout retains the installed Debian version. Verify the sealed
     # candidate before sending it to the authenticated target.
     actual="sha256:$(openssl pkey -pubin -in "$LAB_TRUSTED_PUBLIC_KEY" -outform DER | sha256sum | cut -d ' ' -f1)"
@@ -79,17 +82,43 @@ else
       done
     fi
   fi
-  source "$scripts/remote.sh"
   prepare_remote_transport
   # The product installer owns config parsing and transport. Append immutable
   # release verification inputs; no credentials appear in command arguments.
   printf '\nRELEASE_PUBLIC_KEY_PATH=%q\nRELEASE_PUBLIC_KEY_FINGERPRINT=%q\nALLOW_UNSIGNED_LOCAL_PACKAGE=false\n' \
     "$LAB_TRUSTED_PUBLIC_KEY" "$LAB_TRUSTED_KEY_FINGERPRINT" >> "$config"
   source "$config"
-  if [[ "$target" == netcup && "$delivery" == partial ]]; then
-    [[ "$(remote_transport_run_root dpkg-query -W '-f=${db:Status-Status}' "$package")" == installed ]] || {
-      echo "Install the signed $package DEB before a partial Netcup deployment." >&2; exit 1;
-    }
+  if [[ "$delivery" == partial ]]; then
+    installed="$(remote_transport_run_root dpkg-query -W '-f=${db:Status-Status} ${Version}' "$package")"
+    installed_base="${installed#installed }"
+    if [[ -n "$variant" ]]; then
+      installed_base="$(release_project_parse_deb "$installed_base" && printf '%s' "$RELEASE_PRODUCT_VERSION")" || installed_base=
+    fi
+    if [[ "$installed" != installed\ * || ! "$installed_base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      echo "Invalid $package installation for partial $version. Package state is $installed." >&2
+      exit 1
+    fi
+    if [[ "$installed_base" != "$base" ]]; then
+      dpkg --compare-versions "$installed_base" lt "$base" || {
+        echo "Partial $version cannot replace $package $installed_base." >&2
+        exit 1
+      }
+      # Use the same receipt and image checks as the locked client installer.
+      # Check every selected service before backup, API stop or data changes.
+      source "$packaging/client-tools/client-project.sh"
+      RELEASE_PROJECT_POLICY=config/packaging/release-project.json
+      state_root="$(jq -er .clientTools.stateDirectory "$RELEASE_PROJECT_POLICY")"
+      server_dir="$(jq -er .clientTools.serverDirectory "$RELEASE_PROJECT_POLICY")"
+      check_patch="$(release_project_patch_probe)"
+      for service in "${services[@]}"; do
+        policy="$(release_project_client_service "$service")"
+        remote_transport_run_root bash -ec "$check_patch" \
+          _ "$version" "${installed#installed }" "$policy" "$state_root" "$server_dir" || {
+          echo "Partial $version requires $package $base or an applied ${version%.*}.x patch for $service." >&2
+          exit 1
+        }
+      done
+    fi
   fi
   if [[ "${LAB_PREPARE_HOST:-false}" == true ]]; then
     remote_transport_scp "$packaging/client-tools/prepare-debian13-minimal.sh" /tmp/myscoutee-prepare-host.sh
@@ -99,7 +128,7 @@ else
     remote_transport_run_root env MYSCOUTEE_BACKUP_REQUIRE_COMPLETE=true \
       "/opt/$package/packaging/scripts/backup-production.sh"
   elif [[ "$delivery" != deb ]]; then
-    echo 'A fresh host requires a major/full DEB installation before partial updates.' >&2
+    echo 'A fresh host requires a full DEB installation before partial updates.' >&2
     exit 1
   fi
   if [[ "$delivery" == deb ]]; then
@@ -154,7 +183,7 @@ receipt={'target':sys.argv[2], 'version':sys.argv[3], 'installed':True}
 if sys.argv[4]:
     receipt['mobileBuilds']={k:int(v) for k,v in (entry.split('=') for entry in sys.argv[4].split(','))}
 if receipt['target']=='kvm':
-    runtime=json.loads((state.parent/'config/microservices/deploy/runtime.json').read_text())
+    runtime=json.loads(pathlib.Path('config/microservices/deploy/runtime.json').read_text())
     receipt['url']='http://127.0.0.1:'+str(runtime['localPort'])
 (state/('deployed-'+sys.argv[2]+'.json')).write_text(json.dumps(receipt)+'\n')
 PY

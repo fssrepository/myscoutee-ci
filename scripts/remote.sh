@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Runner state lives in <project>/.lab. Manual runs keep separate candidates
+# in <project>/.local/deploy without moving the product's packaging scripts.
+candidate_project_root() {
+  local parent
+  parent="$(dirname -- "$1")"
+  printf '%s\n' "${parent%/.local/deploy}"
+}
+
 # Use the product-owned SSH transport with environment-scoped GitLab FILE inputs.
 prepare_remote_transport() {
   : "${LAB_INSTALL_CONFIG:?Environment-scoped install configuration is required}"

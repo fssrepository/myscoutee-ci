@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TYPES = {'npm', 'angular-library', 'frontend', 'java-base', 'java-client',
          'go-image', 'nginx-image', 'python-deb', 'application', 'source', 'legacy-source', 'ci'}
 # Normal compilation is automatic. This recipe's build itself creates a DEB;
-# application DEB and KVM assembly have separate manual jobs.
+# full application releases bundle the DEB during the regular build.
 MANUAL_BUILD_TYPES = {'python-deb'}
 
 

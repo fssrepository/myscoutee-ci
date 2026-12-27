@@ -23,6 +23,13 @@ def next_version(current, kind):
     return f'{major}.{minor}.{patch + 1}'
 
 
+def package_base(version):
+    match = VERSION.fullmatch(version)
+    if not match:
+        raise ValueError('Expected a stable application version')
+    return f'{match[1]}.{match[2]}.0'
+
+
 def plan(baseline, tags, title):
     kind = release_kind(title)
     if kind is None:
@@ -31,5 +38,11 @@ def plan(baseline, tags, title):
     if not VERSION.fullmatch(baseline):
         raise ValueError('Invalid baseline version')
     previous = max(candidates, key=lambda value: tuple(map(int, value.split('.'))))
-    return {'previous': previous, 'version': next_version(previous, kind), 'kind': kind,
-            'delivery': 'deb' if kind == 'major' else 'partial'}
+    version = next_version(previous, kind)
+    return {'previous': previous, 'version': version, 'kind': kind,
+            'delivery': 'deb' if version == package_base(version) else 'partial'}
+
+
+if __name__ == '__main__':
+    import sys
+    print(package_base(sys.argv[1]))

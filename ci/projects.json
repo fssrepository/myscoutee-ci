@@ -141,7 +141,7 @@
       "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-backend",
       "LAB_KUBE_CONTEXT": "myscoutee/ci:backend-kvm",
       "LAB_KUBE_NAMESPACE": "myscoutee-backend",
-      "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS": "1.5.0"
+      "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS": "1.6.0"
     },
     "release_notes": "guides/development/releases/v{version}.md",
     "release_name": "MyScoutee Backend",
@@ -169,7 +169,7 @@
       "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-template",
       "LAB_KUBE_CONTEXT": "myscoutee/ci:template-kvm",
       "LAB_KUBE_NAMESPACE": "myscoutee-template",
-      "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS": "1.5.0"
+      "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS": "1.6.0"
     },
     "release_notes": "guides/releases/v{version}.md",
     "release_name": "MyScoutee Template"
@@ -259,7 +259,8 @@
     ],
     "workspace_path": "myscoutee-backend/server/app",
     "variables": {
-      "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-server"
+      "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-server",
+      "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS": "1.6.0"
     }
   }
 }
