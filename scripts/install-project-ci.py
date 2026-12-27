@@ -7,7 +7,8 @@ import subprocess
 import json
 import re
 from pathlib import Path
-from catalog import read_catalog, MANUAL_BUILD_TYPES
+from catalog import read_catalog, MANUAL_BUILD_TYPES, consumers
+from project import bind_server_base
 
 
 def files(name,spec):
@@ -48,13 +49,15 @@ def bind_snapshot(workspace, distribution):
     """Use the verified Base distribution, native package locks and the pinned Go checkout."""
     manifest=json.loads((distribution/'base-packages.json').read_text())
     version,revision=manifest['version'],manifest['revision']
-    if not version.endswith('-snapshot') or not re.fullmatch('[a-f0-9]{40}',revision):
+    if not re.fullmatch(r'\d+\.\d+\.\d+-snapshot',version) or not re.fullmatch('[a-f0-9]{40}',revision):
         raise ValueError('Expected a Base snapshot at a Git commit')
+    if subprocess.check_output(['git','rev-parse','HEAD'],cwd=workspace/'myscoutee-base',text=True).strip()!=revision:
+        raise ValueError('Check out the Base revision identified by the snapshot')
     projects=read_catalog()
     sources={}
     for entry in manifest['packages']:
         archive=distribution/entry['file']
-        if (archive.parent!=distribution or archive.is_symlink() or entry['revision']!=revision
+        if (entry['target'] in sources or Path(entry['file']).name!=entry['file'] or archive.is_symlink() or entry['revision']!=revision
                 or entry['version']!=version+'-'+entry['target']
                 or hashlib.sha256(archive.read_bytes()).hexdigest()!=entry['sha256']):
             raise ValueError('Base snapshot integrity mismatch')
@@ -63,7 +66,7 @@ def bind_snapshot(workspace, distribution):
         raise ValueError('The snapshot must cover the selected application targets')
     catalog=Path(__file__).resolve().parents[1]/'ci/projects.json'
     data=json.loads(catalog.read_text())
-    for name in ('myscoutee-frontend','myscoutee-backend','myscoutee-template'):
+    for name in consumers(projects,'myscoutee-base'):
         spec=projects[name]
         root=(workspace/spec.get('workspace_path',name)).resolve()
         app=root/'frontend' if spec['type']=='application' else root
@@ -77,6 +80,8 @@ def bind_snapshot(workspace, distribution):
             lock=json.loads((workspace/'myscoutee-base/frontend'/framework/'package-lock.json').read_text())
             pin=lock['packages'].get('node_modules/@fssrepository/myscoutee-components',{})
             if pin.get('resolved','').startswith('file:'):
+                subprocess.run(['python3','config/packaging/packages.py','snapshot',framework],
+                               cwd=workspace/'myscoutee-base',check=True)
                 web.append(components/Path(pin['resolved']).name)
             for folder,files in [(framework,web),('mobile',[sources[t] for t in matrix['mobile']])]:
                 if not files: continue
@@ -84,10 +89,9 @@ def bind_snapshot(workspace, distribution):
                 subprocess.run(['npm','install','--ignore-scripts','--package-lock-only','--no-fund',
                                 '--no-audit',*(['--save-dev'] if folder=='mobile' else []),*archives],
                                cwd=app/folder,check=True)
-        if spec['type']!='frontend' and matrix['server']=='go':
+        if spec['type']!='frontend':
             server=root/'server/app' if spec['type']=='application' else root
-            subprocess.run(['go','mod','edit','-require=github.com/fssrepository/myscoutee-base/server/go@v'+version+'-go'],
-                           cwd=server/'go',check=True)
+            bind_server_base(server,version)
         data[name]['base_snapshot']=revision
     catalog.write_text(json.dumps(data,indent=2)+'\n')
 

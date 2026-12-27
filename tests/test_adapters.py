@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 from configure import load_env, resolve, upsert
-from project import Project, digest
+from project import Project, digest, bind_server_base
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -544,6 +544,49 @@ class CandidateTests(unittest.TestCase):
                     os.environ['LAB_UPSTREAM_PROJECT']=rejected
                     with self.assertRaisesRegex(ValueError,'Unexpected upstream'):
                         candidate.consume_upstream()
+
+    @unittest.skipUnless(shutil.which('go'), 'Go module editor required')
+    def test_base_snapshot_updates_every_server_manifest_without_builds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            (root/'java/gradle').mkdir(parents=True)
+            (root/'rust').mkdir()
+            (root/'go').mkdir()
+            java=root/'java/gradle/libs.versions.toml'
+            rust=root/'rust/Cargo.toml'
+            lock=root/'rust/Cargo.lock'
+            go=root/'go/go.mod'
+            java.write_text('base = "1.6.0-java"\n')
+            rust.write_text('myscoutee-base = { path = "../base", version = "=1.6.0-rust" }\n')
+            lock.write_text('name = "myscoutee-base"\nversion = "1.6.0-rust"\n')
+            go.write_text('module example.test/server\n')
+            for version in ('1.8.2-snapshot','1.8.2'):
+                bind_server_base(root,version)
+                for file,channel in ((java,'java'),(go,'go'),(rust,'rust'),(lock,'rust')):
+                    self.assertIn(version+'-'+channel,file.read_text())
+
+    def test_base_snapshot_keeps_the_source_commit_when_packaged(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{
+                'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':'myscoutee-base'},clear=True):
+            script=Path(directory)/'config/packaging/packages.py'
+            script.parent.mkdir(parents=True)
+            version='1.8.2-snapshot'
+            script.touch()
+            candidate=Project()
+            candidate.release={'version':version}
+            artifact=candidate.dist/'base-go.tar.gz'
+            artifact.write_bytes(b'go')
+            revision='a'*40
+            manifest={'version':version,'revision':revision,'packages':[{
+                'target':'go','file':artifact.name,'version':version+'-go','revision':revision,'sha256':digest(artifact)}]}
+            (candidate.dist/'base-packages.json').write_text(json.dumps(manifest))
+            with patch.object(candidate,'cmd',side_effect=[json.dumps({'version':version,'target':['go']}),revision]), \
+                    patch.object(candidate,'snapshot') as commit:
+                candidate.package()
+                commit.assert_not_called()
+            self.assertTrue((candidate.state/'artifact-manifest.json').is_file())
+            with self.assertRaisesRegex(ValueError,'Cannot publish'):
+                candidate.verify_frontend_release()
 
     def test_components_snapshot_plans_the_pending_patch(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{

@@ -10,7 +10,7 @@ publication emits downstream pipelines; a build or local deploy does not.
 | npm | Existing package scripts; locked npm tarball | No separate compilation |
 | Angular library | `build`, `prepare:release`; dist tarball | Automatic |
 | Frontend | `build:prod`, `build:github`; prod/docs bundles | Automatic |
-| Java base | Existing `publishRelease`, `releaseArchive`; staged Maven set | Automatic |
+| Base | One package per selected server, web and mobile target | Automatic |
 | Java client | Existing `releaseArchive`, distributions; Maven/CLI archives | Automatic |
 | Go image | Native Dockerfile and version label | Automatic |
 | Nginx image | Native Dockerfile; existing optional image assertions | Automatic |
@@ -18,16 +18,26 @@ publication emits downstream pipelines; a build or local deploy does not.
 | Application | Existing packaging CLI; product image policy, client tools | Automatic |
 | Source / legacy | Exact candidate source archive | No compilation claim |
 
-`myscoutee-components` releases trigger both frontends. Each frontend triggers only
-its own application. Base, packaging, nginx, MCP, microservices, e2e and qa feed
-both applications. Registry and payment-simulator feed backend only. The template
-never inherits backend-only services. Skills feed the agent's fixture dependency.
+Set `matrix.server`, `matrix.frontend` and the `matrix.mobile` array on each
+application in `ci/projects.json`. Use `[]` for web only. Run
+`python3 scripts/install-project-ci.py .. --update` to propagate those choices to
+the submodules and to the combined Base and Components jobs.
 
-Consumer updates are narrow: npm declaration and lock, the existing base TOML
-version, frontend gitlink, exact image default/digest owners, or a pinned
-microservices source checkout. Unexpected/missing bindings fail explicitly.
-Packaging's backend/template/registry test fixtures are not release dependencies;
-they are cloned only for the optional test and cannot create a release cycle.
+For a Base snapshot, check out its source revision and extract the verified
+distribution into a directory containing `base-packages.json`. Run
+
+```sh
+python3 scripts/install-project-ci.py .. --update --base-snapshot "$distribution"
+```
+
+This updates the project descriptors, npm locks and server versions together.
+Commit the frontend and backend before updating MyScoutee's submodule references.
+The CI jobs use that exact Base revision. Snapshots cannot be published as releases.
+
+Base supplies the Template and the two MyScoutee submodules. Components flow
+through Base so the clients receive compatible packages. Registry and payment
+simulation are specific to MyScoutee. Packaging tests use pinned checkouts of
+MyScoutee, Template and Registry as fixtures.
 
 KVM uses separate assembly images from the same candidate source family, because
 split services are not byte-identical to the monolith image. `package:kvm` is a

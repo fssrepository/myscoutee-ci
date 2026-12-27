@@ -41,6 +41,28 @@ def base_maven_version(version):
     return version + ('-java' if tuple(map(int,version.split('.'))) >= (1,6,0) else '')
 
 
+def bind_server_base(server, version):
+    """Update all server manifests from the same Base version without compiling them."""
+    numeric=version.removesuffix('-snapshot')
+    if not VERSION.fullmatch(numeric): raise ValueError('Invalid Base version')
+    modern=tuple(map(int,numeric.split('.'))) >= (1,6,0)
+    java=version+'-java' if modern else base_maven_version(version)
+    edits=[(server/'java/gradle/libs.versions.toml',r'^base\s*=\s*"[^"]+"',f'base = "{java}"')]
+    if modern and (server/'rust/Cargo.toml').exists():
+        edits.extend([
+            (server/'rust/Cargo.toml',r'^(myscoutee-base\s*=\s*\{[^\n]*version\s*=\s*"=)[^"]+"',r'\g<1>'+version+'-rust"'),
+            (server/'rust/Cargo.lock',r'^(name = "myscoutee-base"\nversion = ")[^"]+"',r'\g<1>'+version+'-rust"')])
+    updates={}
+    for path,pattern,value in edits:
+        text,count=re.subn(pattern,value,path.read_text(),flags=re.M)
+        if count!=1: raise ValueError('Expected exactly one Base version in '+str(path))
+        updates[path]=text
+    if modern and (server/'go/go.mod').exists():
+        run('go','mod','edit','-require=github.com/fssrepository/myscoutee-base/server/go@v'+version+'-go',cwd=server/'go')
+    for path,text in updates.items():
+        if text!=path.read_text(): path.write_text(text)
+
+
 def publish_maven_file(repository, username, name, content):
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
         raise ValueError('Invalid GitHub repository')
@@ -341,13 +363,7 @@ class Project:
                         self.npm(workspace,'install','--package-lock-only','--ignore-scripts','--no-audit','--no-fund')
             if self.kind=='frontend' or self.spec.get('server'): return
             server=self.root/'server/app' if self.kind=='application' else self.root
-            path=server/'java/gradle/libs.versions.toml'
-            text,count=re.subn(r'^base\s*=\s*"[^"]+"',f'base = "{base_maven_version(version)}"',path.read_text(),flags=re.M)
-            if count!=1: raise ValueError('Expected exactly one base version owner')
-            path.write_text(text)
-            module=server/'go/go.mod'
-            if module.exists() and tuple(map(int,version.split('.'))) >= (1,6,0):
-                self.cmd('go','mod','edit','-require=github.com/fssrepository/myscoutee-base/server/go@v'+version+'-go',cwd=module.parent)
+            bind_server_base(server,version)
         elif event_type=='frontend' or upstream==self.spec.get('server'):
             checkout=Path('frontend' if upstream==self.spec.get('frontend') else 'server/app')
             revision=required('LAB_UPSTREAM_REVISION')
@@ -637,9 +653,11 @@ class Project:
 
     def package(self):
         version=self.release['version']
-        # Snapshot the precise version/dependency edits before archive creation.
-        # It remains local until the manual release gate pushes its tag.
-        self.snapshot()
+        # A Base snapshot already identifies the exact revision used by the matrix.
+        if self.base_matrix and version.endswith('-snapshot'):
+            self.verify_base_packages()
+        else:
+            self.snapshot()
         if self.component_matrix:
             for archive, _, _ in self.component_archives():
                 shutil.copyfile(archive, self.dist/archive.name)
