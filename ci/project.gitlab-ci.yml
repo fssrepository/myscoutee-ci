@@ -89,6 +89,24 @@ test:
   allow_failure: true
   script: ['python3 "$LAB_LIBRARY/scripts/project.py" test']
 
+go:coverage:
+  stage: test
+  rules:
+    - exists: [config/sonarqube/runtime.properties]
+      when: manual
+      allow_failure: true
+  script:
+    - |
+      module=$(python3 -c 'import json; print(json.load(open("config/sonarqube/project.json"))["modules"]["runtime"])')
+      case "$module" in
+        go|server/app/go) bash "$LAB_LIBRARY/scripts/go-server.sh" --coverage "$module" ;;
+        .|server/go) (cd "$module" && bash "$LAB_LIBRARY/scripts/go-coverage.sh") ;;
+        *) echo "Unsupported Go module $module" >&2; exit 1 ;;
+      esac
+  artifacts:
+    paths: ["**/build/sonar/tests.json", "**/build/sonar/coverage.out", "**/build/sonar/branches.xml"]
+    expire_in: 7 days
+
 build:
   stage: build
   interruptible: true

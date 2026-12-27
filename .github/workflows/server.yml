@@ -10,6 +10,19 @@ jobs:
   server:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    services:
+      mongo:
+        image: mongo:8.2.5
+        ports: [27017]
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ping:1}).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      redis:
+        image: redis:8.6.1-alpine
+        ports: [6379]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 12
     concurrency:
       group: server-${{ github.ref }}
       cancel-in-progress: false
@@ -43,7 +56,11 @@ jobs:
         with:
           go-version: '1.26.2'
           cache-dependency-path: go/go.sum
-      - run: bash .lab/library/scripts/go-server.sh go .lab/base/server/go
+      - name: Run unit and isolated integration tests before building Go
+        env:
+          MYSCOUTEE_TEST_MONGO_PORT: ${{ job.services.mongo.ports[27017] }}
+          MYSCOUTEE_TEST_REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+        run: bash .lab/library/scripts/go-server.sh go .lab/base/server/go
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: fssrepository/myscoutee-packaging

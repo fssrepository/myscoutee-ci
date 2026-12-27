@@ -64,6 +64,22 @@ class ConfigurationTests(unittest.TestCase):
 
 
 class CandidateTests(unittest.TestCase):
+    def test_build_stops_on_unit_test_failures(self):
+        for name in ('myscoutee-frontend', 'myscoutee-payment-simulator', 'myscoutee-server'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                    'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': name}, clear=True):
+                project = Project()
+                project.release = {'version': '1.6.1', 'pipeline': '1'}
+                with patch.object(project, 'cmd', side_effect=RuntimeError('test failed')) as run:
+                    with self.assertRaisesRegex(RuntimeError, 'test failed'):
+                        project.build()
+                    run.assert_called_once()
+                    if name == 'myscoutee-server':
+                        self.assertEqual(Path(run.call_args.args[1]).name, 'go-server.sh')
+                    else:
+                        self.assertIn('test', run.call_args.args)
+                    self.assertFalse((project.state / 'tests.json').exists())
+
     @unittest.skipUnless(shutil.which('git'), 'Native Git Pages integration')
     def test_pages_commit_uses_built_docs_without_cloning_or_source_files(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {

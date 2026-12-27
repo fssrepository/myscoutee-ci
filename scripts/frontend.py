@@ -118,6 +118,7 @@ def web(version, android, publish):
     if publish and json.loads((WEB / 'package.json').read_text())['version'] != version:
         raise ValueError('Tag and frontend version must agree')
     install(WEB)
+    command('npm', 'test', '--', '--watch=false', cwd=WEB)
     command('npm', 'run', 'build:prod', cwd=WEB)
     if json.loads((WEB / 'prod/app-version.json').read_text())['version'] != version:
         raise ValueError('Unexpected stamped version')

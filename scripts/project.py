@@ -266,7 +266,7 @@ class Project:
                 if (self.root/directory/'package-lock.json').exists():
                     self.npm(directory,'ci','--ignore-scripts','--no-audit','--no-fund')
         if self.kind == 'go-image':
-            print('Go build dependencies are owned by the multi-stage Dockerfile; host Go is required only for optional tests.')
+            print('Go build dependencies are owned by the multi-stage Dockerfile. Host tests use the runner toolchain.')
         inputs={'source':self.release['source'],'version':self.release['version']}
         if os.environ.get('LAB_UPSTREAM_PROJECT'):
             inputs['upstream']={key.removeprefix('LAB_UPSTREAM_').lower():os.environ[key]
@@ -441,7 +441,10 @@ class Project:
         elif self.kind=='angular-library':
             self.npm('.','run','build')
             self.npm('.','run','prepare:release')
+        elif self.name=='myscoutee-server':
+            self.cmd('bash',Path(__file__).with_name('go-server.sh'),'go')
         elif self.kind=='frontend':
+            self.test()
             self.npm(self.frontend_dir,'run','build:prod')
             # Pages reflects the released source version, not the next candidate.
             self.cmd('npm','--prefix',self.frontend_dir,'run','build:github',
@@ -456,6 +459,8 @@ class Project:
             self.cmd('python3','guides/manuals/build_pdf.py')
             self.cmd('bash','packaging/build_deb.sh')
         elif self.kind in ('go-image','nginx-image'):
+            if self.name=='myscoutee-payment-simulator':
+                self.test()
             image=required('LAB_IMAGE_NAMESPACE').rstrip('/')+'/'+self.name+':'+version
             self.cmd('docker','build','--network',os.environ.get('LAB_DOCKER_BUILD_NETWORK','default'),
                      '--build-arg','MYSCOUTEE_VERSION='+version,
@@ -482,6 +487,8 @@ class Project:
                     '_',config,self.root/'server','https://github.com/fssrepository/myscoutee-base.git',language)
                 if language=='go':
                     self.cmd('bash',Path(__file__).with_name('go-server.sh'),'server/app/go','../myscoutee-base/server/go')
+            if 'frontend' not in selected and (self.root/self.frontend_dir/'package.json').exists():
+                self.npm(self.frontend_dir,'test','--','--watch=false')
             self.cmd('npm','--prefix','config/packaging','run','release','--','build-production',
                 env=dict(os.environ,BUILD_FRONTEND='false' if 'frontend' in selected else 'true',
                          BUILD_BACKEND='false' if language=='go' else 'true'))

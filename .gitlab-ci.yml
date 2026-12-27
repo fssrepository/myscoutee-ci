@@ -33,6 +33,7 @@ validate:git:
     - when: on_success
   script:
     - python3 -m unittest discover -s tests -p test_adapters.py -k source_archive -k application_patch -k frontend_snapshot -v
+    - python3 -m unittest discover -s tests -p 'test_go_*.py' -v
 
 maintenance:retention:
   stage: validate

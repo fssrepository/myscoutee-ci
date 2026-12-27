@@ -62,6 +62,7 @@ class FrontendTests(unittest.TestCase):
                 patch.object(app, 'snapshot') as snapshot, patch.object(app, 'command') as run:
             app.web('1.6.0', True, False)
             snapshot.assert_called_once_with(True)
+            run.assert_any_call('npm', 'test', '--', '--watch=false', cwd=react)
             run.assert_any_call('npm', 'run', 'build:prod', cwd=react)
 
     def test_snapshot_is_local_to_the_selected_framework_and_rejected_on_release(self):
@@ -99,6 +100,19 @@ class FrontendTests(unittest.TestCase):
                     app.web('1.6.2', False, False)
                     snapshot.assert_not_called()
                     run.assert_any_call('npm', 'run', 'build:prod', cwd=web)
+
+    def test_angular_test_failure_stops_production_build(self):
+        packages = {'node_modules/@fssrepository/myscoutee-components': {'version': '1.6.1'}}
+        (app.WEB / 'package-lock.json').write_text(json.dumps({'packages': packages}))
+
+        def command(*args, cwd):
+            if args[:2] == ('npm', 'test'):
+                raise RuntimeError('failed suite')
+
+        with patch.object(app, 'command', side_effect=command) as run:
+            with self.assertRaisesRegex(RuntimeError, 'failed suite'):
+                app.web('1.6.1', True, False)
+            run.assert_called_with('npm', 'test', '--', '--watch=false', cwd=app.WEB)
 
     def android_outputs(self, signed=False, web=b'test'):
         suffix = '' if signed else '-unsigned'

@@ -102,9 +102,12 @@ flowchart TD
 
 The `build` job retains files in its pipeline-specific workspace and images in
 the native runner Docker daemon. Candidate copies are not uploaded to registries.
-The manual release publishes versioned files and images to GitLab and GitHub/GHCR. Normal builds (including
-backend/frontend) run automatically. Tests are optional
-manual jobs and do not block packaging; not running them is not a test pass.
+The manual release publishes versioned files and images to GitLab and GitHub/GHCR. Normal builds run automatically. The Go server, Base Go package, embedded
+Template server, frontend owners and payment simulator run their unit tests
+before packaging. The standalone server workflow on GitHub also runs the
+integration suite with disposable MongoDB and Redis services. No provider
+credentials or E2E fixtures are required. The separate GitLab test job
+remains manual.
 The application build packages a full DEB for each `x.y.0` candidate.
 Use the manual `package:deb` job to request a full installer for a patch.
 The admin client build and `package:kvm` remain manual. Release and deployment
@@ -239,6 +242,39 @@ python3 scripts/build-runner.py
 Bootstrap API tokens expire after 30 days; generated group release tokens after
 90 days. Replace expired external token files and rerun provisioning/configuration.
 Removing a local token file does not revoke an older still-valid token.
+
+## Go coverage
+
+The shared GitLab pipeline offers a manual `go:coverage` job for projects
+with a Go runtime in `config/sonarqube/project.json`. Release checks remain
+independent. The job uses the module's normal test selection and keeps the
+three reports for seven days. It does not publish to the operator's Sonar
+server or require a Sonar credential.
+
+For local use run `bash /path/to/myscoutee-ci/scripts/go-coverage.sh` from
+the module root with its usual Go workspace. For a pinned Server or Template
+checkout, `bash /path/to/myscoutee-ci/scripts/go-server.sh --coverage MODULE`
+sets up the same Base version as the release build. This mode skips service
+integration tests and binary packaging.
+
+The first run produces Go test events and a native coverage profile under
+`build/sonar`. The second uses Go's temporary source overlay to measure
+branch outcomes. Source files, module manifests and release binaries stay
+untouched. Only the first run contributes to test counts. A failed run
+invalidates the branch report.
+
+* Count both outcomes of each boolean operand in `if` and conditional
+  `for` guards, splitting short-circuit `&&` and `||` expressions. A
+  skipped operand contributes no hits. Repeated hits across packages count once.
+* Count each explicit `case` or `default` body in switches, type switches
+  and selects once, even when it represents multiple values.
+* The scope excludes implicit alternatives, range iteration, unconditional
+  loops and boolean expressions outside these guards. This is a project
+  metric for source-level decisions. Comparisons with JaCoCo or V8 should
+  use each tool's own definition.
+
+Import `tests.json`, `coverage.out` and `branches.xml` together with the
+existing MyScoutee SonarQube runtime scanner.
 
 ## Verify
 
