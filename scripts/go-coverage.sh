@@ -4,6 +4,11 @@ set -euo pipefail
 tool="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/go-coverage.go"
 out=build/sonar
 mkdir -p "$out"
+# Match Registry's release tests. Concurrent instrumented SQLite migrations
+# can exceed the production startup deadline on a cold runner.
+if [[ "$(go list -m -f '{{.Path}}')" == github.com/fssrepository/myscoutee-registry ]]; then
+    export GOFLAGS="${GOFLAGS:-} -p=1"
+fi
 rm -f -- "$out/branches.xml" "$out/coverage.out"
 
 # Keep one native Test event stream. A package block is covered if any test

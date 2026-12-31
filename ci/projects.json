@@ -16,7 +16,10 @@
   "myscoutee-base": {
     "type": "java-base",
     "frontend_snapshots": {
-      "components": "867e00a5d8ec1e0a6c5c0efc29957a852a45c8da"
+      "components": {
+        "angular": "599e881579805a7012bddda28b85055cb1122d4f",
+        "react": "e04e1bd2352d822065fec0c5e14be27dab327d85"
+      }
     },
     "depends_on": [
       "myscoutee-components"
@@ -118,7 +121,7 @@
     },
     "release_notes": "guides/releases/v{version}.md",
     "release_name": "MyScoutee Frontend",
-    "base_snapshot": "aca40d65446e8d6a7fea9bf121de0c07c4fb04de"
+    "base_snapshot": "2c3ee51429b6beebb063cd2e4570f51caeb0bf2e"
   },
   "myscoutee": {
     "type": "application",
@@ -191,7 +194,7 @@
         "android"
       ]
     },
-    "base_snapshot": "aca40d65446e8d6a7fea9bf121de0c07c4fb04de"
+    "base_snapshot": "2c3ee51429b6beebb063cd2e4570f51caeb0bf2e"
   },
   "myscoutee-client": {
     "type": "java-client",
@@ -281,6 +284,6 @@
       "LAB_GITHUB_REPOSITORY": "fssrepository/myscoutee-backend",
       "MYSCOUTEE_COMPATIBLE_PACKAGE_VERSIONS": "1.6.0"
     },
-    "base_snapshot": "aca40d65446e8d6a7fea9bf121de0c07c4fb04de"
+    "base_snapshot": "2c3ee51429b6beebb063cd2e4570f51caeb0bf2e"
   }
 }

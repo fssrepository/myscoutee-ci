@@ -2,7 +2,7 @@
 # Share one native build between standalone servers and embedded applications.
 set -euo pipefail
 mode=build
-if [[ "${1:-}" == --ref || "${1:-}" == --coverage || "${1:-}" == --test ]]; then
+if [[ "${1:-}" == --ref || "${1:-}" == --coverage || "${1:-}" == --e2e || "${1:-}" == --test ]]; then
     mode="$1"
     shift
 fi
@@ -43,13 +43,13 @@ if [[ "$mode" == --coverage ]]; then
     bash "$scripts/go-coverage.sh"
     exit 0
 fi
-go test -mod=readonly -count=1 ./...
-# Only the standalone server workflow provisions these disposable services.
-if [[ -n "${MYSCOUTEE_TEST_MONGO_PORT:-}" || -n "${MYSCOUTEE_TEST_REDIS_PORT:-}" ]]; then
+if [[ "$mode" == --e2e ]]; then
     : "${MYSCOUTEE_TEST_MONGO_PORT:?Missing test MongoDB port}"
     : "${MYSCOUTEE_TEST_REDIS_PORT:?Missing test Redis port}"
-    go test -mod=readonly -count=1 -tags=integration ./...
+    go test -mod=readonly -count=1 -tags=e2e -run '^TestE2E' ./...
+    exit 0
 fi
+go test -mod=readonly -count=1 ./...
 if [[ "$mode" == --test ]]; then exit 0; fi
 mkdir -p build/libs
 go build -mod=readonly -trimpath -buildvcs=false -o build/libs/server .

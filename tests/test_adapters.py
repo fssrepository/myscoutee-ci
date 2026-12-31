@@ -127,6 +127,58 @@ class CandidateTests(unittest.TestCase):
             self.assertEqual(subprocess.check_output(['git','-C',str(root),'diff-tree',
                 '--no-commit-id','--name-only','-r',second],text=True).splitlines(),['docs/index.html'])
 
+    def test_pages_dispatch_requires_selected_master_and_checks_both_demo_archives(self):
+        source='123456789abc'+'0'*28
+        for name,web in [('myscoutee-frontend','angular'),('myscoutee-template','frontend/angular')]:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                    'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name,'CI_DEFAULT_BRANCH':'master',
+                    'GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_REF':'refs/heads/master',
+                    'GITHUB_SHA':source,'GITHUB_REPOSITORY':'fssrepository/'+name,'GITHUB_RUN_ID':'14',
+                    'GH_TOKEN':'fixture'},clear=True):
+                project=Project()
+                docs=project.root/web/'docs'
+                docs.mkdir(parents=True)
+                (docs.parent/'package.json').write_text('{"version":"1.6.1"}')
+                (docs/'index.html').write_text(f'<base href="/{name}/">')
+                (docs/'404.html').write_text(f"location.replace('/{name}/')")
+                stamp=docs/'app-version.json'
+                for env in ({'GITHUB_REF':'refs/heads/feature/demo'}, {'GITHUB_REF':'refs/tags/v1.6.1'},
+                            {'GITHUB_EVENT_NAME':'push'}, {'GITHUB_REPOSITORY':'other/'+name}):
+                    with patch.dict(os.environ,env), self.assertRaisesRegex(ValueError,'manually'):
+                        project.pages(github_dispatch=True)
+                with patch.object(project,'cmd',return_value='old'), self.assertRaisesRegex(ValueError,'checkout'):
+                    project.github_pages_candidate()
+                with patch.object(project,'cmd',return_value=source):
+                    project.github_pages_candidate()
+                self.assertEqual(project.release,{'source':source,'version':'1.6.1','pipeline':'14'})
+                for version,sha in [('1.6.0',source[:12]),('1.6.1','bad'),('1.6.1',source[:12])]:
+                    stamp.write_text(json.dumps({'version':version,'gitSha':sha}))
+                    project.package_pages()
+                    project.record_artifacts()
+                    if version!='1.6.1' or sha!=source[:12]:
+                        with self.assertRaisesRegex(ValueError,'Pages version'):
+                            project.pages_commit(None,verify_demo=True)
+                with patch('github_cli.ensure'), patch.object(project,'github_api') as api, \
+                     patch.object(project,'cmd') as command:
+                    def git(*args,**kwargs):
+                        if 'ls-remote' in args:
+                            return source if args[-1]=='refs/heads/master' else ''
+                        if 'commit-tree' in args: return 'demo'
+                        return source
+                    command.side_effect=git
+                    api.return_value={'build_type':'legacy','source':{'branch':'none','path':'/'}}
+                    with self.assertRaisesRegex(ValueError,'Settings > Pages'):
+                        project.pages(github_dispatch=True)
+                    self.assertTrue(any(c.args[-1]=='demo:refs/heads/gh-pages' for c in command.call_args_list))
+                    api.assert_called_once_with('GET','repos/fssrepository/'+name+'/pages')
+                    api.return_value={'build_type':'legacy','source':{'branch':'gh-pages','path':'/docs'}}
+                    project.pages(github_dispatch=True)
+                    api.assert_called_with('POST','repos/fssrepository/'+name+'/pages/builds')
+                    command.side_effect=[source,'advanced']
+                    with self.assertRaisesRegex(ValueError,'default branch changed'):
+                        project.pages(github_dispatch=True)
+                    self.assertFalse((project.state/'github-askpass').exists())
+
     def test_pages_requires_github_cli_before_preparing_publication(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
                 'CI_PROJECT_DIR': directory, 'CI_PROJECT_NAME': 'myscoutee-frontend',

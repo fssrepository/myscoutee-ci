@@ -1,0 +1,111 @@
+name: Deploy GitHub Pages
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  CI_PROJECT_NAME: ${{ github.event.repository.name }}
+  CI_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+  MOBILE_TARGETS: '[]'
+  PYTHONPATH: .lab/library/scripts
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - &library
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: fssrepository/myscoutee-ci
+          ref: ${{ job.workflow_sha }}
+          path: .lab/library
+          persist-credentials: false
+      - id: source
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          from project import Project
+          project = Project()
+          project.github_pages_candidate()
+          print('web=' + project.frontend_dir)
+          PY
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: ${{ steps.source.outputs.web }}/.nvmrc
+          registry-url: https://npm.pkg.github.com
+          scope: '@fssrepository'
+      - id: build
+        name: Build and archive the standalone demo
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from frontend import WEB, install, prepare_dependencies
+          from project import Project
+          project = Project()
+          project.github_pages_candidate()
+          version = project.release['version']
+          os.environ['SOURCE_DATE_EPOCH'] = project.cmd('git', 'show', '-s', '--format=%ct', 'HEAD', capture=True)
+          prepare_dependencies(android=False, publish=False)
+          install(WEB)
+          project.build_pages(version)
+          project.package_pages()
+          project.record_artifacts()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('version=' + version, file=output)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-demo
+          path: |
+            .lab/artifact-manifest.json
+            .lab/dist/*-pages.tar.gz
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    concurrency: github-pages
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - *checkout
+      - *library
+      - uses: actions/download-artifact@v4
+        with:
+          name: standalone-demo
+          path: .lab
+      - name: Publish docs on gh-pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -c 'from project import Project; Project().pages(github_dispatch=True)'
+      - name: Verify the served version and source commit
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          site="https://$GITHUB_REPOSITORY_OWNER.github.io/$CI_PROJECT_NAME"
+          for attempt in {1..18}; do
+            if curl -fsS --max-time 10 "$site/app-version.json?source=$GITHUB_SHA&attempt=$attempt" |
+              jq -e --arg version "$VERSION" --arg sha "${GITHUB_SHA:0:12}" \
+                '.version == $version and .gitSha == $sha'; then
+              echo "$site/" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Pages did not serve $VERSION at $GITHUB_SHA"
+          exit 1

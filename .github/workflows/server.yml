@@ -70,10 +70,12 @@ jobs:
         with:
           go-version: '1.26.2'
           cache-dependency-path: go/go.sum
-      - name: Run unit and isolated integration tests before building Go
+      - name: Run isolated Go E2E with disposable MongoDB and Redis
         env:
           MYSCOUTEE_TEST_MONGO_PORT: ${{ job.services.mongo.ports[27017] }}
           MYSCOUTEE_TEST_REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+        run: bash .lab/library/scripts/go-server.sh --e2e go .lab/base/server/go
+      - name: Run offline Go tests and build the server
         run: bash .lab/library/scripts/go-server.sh go .lab/base/server/go
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

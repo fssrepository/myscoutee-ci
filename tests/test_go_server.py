@@ -32,12 +32,16 @@ class GoServerBuild(unittest.TestCase):
                 (app / 'go.mod').write_text(mod)
                 (app / 'go.sum').touch()
                 (app / 'main.go').write_text(f'package main\nimport base "{module}"\nfunc main() {{ println(base.Value) }}\n')
-                (app / 'integration_test.go').write_text(
-                    '//go:build integration\n\npackage main\nimport ("os"; "testing")\n'
-                    'func TestServices(t *testing.T) {\n'
+                (app / 'main_test.go').write_text(
+                    'package main\nimport ("os"; "testing")\n'
+                    'func TestOffline(t *testing.T) {\n'
+                    ' if err := os.WriteFile("unit.ran", nil, 0600); err != nil { t.Fatal(err) }\n}\n')
+                (app / 'server_e2e_test.go').write_text(
+                    '//go:build e2e\n\npackage main\nimport ("os"; "testing")\n'
+                    'func TestE2EServices(t *testing.T) {\n'
                     ' if os.Getenv("MYSCOUTEE_TEST_MONGO_PORT") != "1234" || '
                     'os.Getenv("MYSCOUTEE_TEST_REDIS_PORT") != "5678" { t.Fatal("wrong services") }\n'
-                    ' if err := os.WriteFile("integration.ran", nil, 0600); err != nil { t.Fatal(err) }\n}\n')
+                    ' if err := os.WriteFile("e2e.ran", nil, 0600); err != nil { t.Fatal(err) }\n}\n')
                 env = dict(os.environ, GOPROXY='off', GOTOOLCHAIN='local')
                 env.pop('MYSCOUTEE_TEST_MONGO_PORT', None)
                 env.pop('MYSCOUTEE_TEST_REDIS_PORT', None)
@@ -49,10 +53,16 @@ class GoServerBuild(unittest.TestCase):
                     subprocess.run(['bash', script, '--coverage', app, base], check=True, env=env)
                     for report in ('tests.json', 'coverage.out', 'branches.xml'):
                         self.assertTrue((app / 'build/sonar' / report).is_file())
-                    self.assertFalse((app / 'integration.ran').exists())
+                    self.assertFalse((app / 'e2e.ran').exists())
                     self.assertFalse((app / 'build/libs/server').exists())
                 subprocess.run(['bash', script, app, base], check=True, env=env)
-                self.assertEqual((app / 'integration.ran').exists(), services)
+                self.assertFalse((app / 'e2e.ran').exists())
+                self.assertTrue((app / 'unit.ran').is_file())
+                if services:
+                    (app / 'unit.ran').unlink()
+                    subprocess.run(['bash', script, '--e2e', app, base], check=True, env=env)
+                    self.assertTrue((app / 'e2e.ran').is_file())
+                    self.assertFalse((app / 'unit.ran').exists())
                 binaries.append((app / 'build/libs/server').read_bytes())
                 self.assertEqual((app / 'go.mod').read_text(), mod)
                 self.assertFalse((app / 'go.work').exists())

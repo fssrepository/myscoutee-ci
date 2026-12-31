@@ -105,8 +105,8 @@ the native runner Docker daemon. Candidate copies are not uploaded to registries
 The manual release publishes versioned files and images to GitLab and GitHub/GHCR. Normal builds run automatically. The Go server, Base Go package, embedded
 Template server, frontend owners and payment simulator run their unit tests
 before packaging. The standalone server workflow on GitHub also runs the
-integration suite with disposable MongoDB and Redis services. No provider
-credentials or E2E fixtures are required. The separate GitLab test job
+Go E2E suite in a separate step with disposable MongoDB and Redis services.
+Provider requests use test responses. No merchant credentials are required. The separate GitLab test job
 remains manual.
 The application build packages a full DEB for each `x.y.0` candidate.
 Use the manual `package:deb` job to request a full installer for a patch.
@@ -179,12 +179,23 @@ installer includes the client tools. Only successful publication
 and release-branch integration trigger consumers. Normal consumer builds are
 automatic; heavy packaging and releases retain their manual gates.
 
-Pages is independent: the automatic frontend build archives `docs/`, and the
+In GitLab the automatic frontend build archives `docs/`, and the
 optional manual `deploy:github` job commits those exact files to the permanent
 `gh-pages` branch without cloning the repository again. It configures GitHub
 Pages to publish from that branch's `/docs` folder and requests a Pages build.
 The source `master` branch does not contain generated docs. A successful job confirms the branch update;
 check the GitHub Pages deployment and served site separately.
+
+On GitHub, open **Actions → Deploy GitHub Pages → Run workflow** on `master`
+in `myscoutee-frontend` or `myscoutee-template`. The GitHub runner builds the
+selected standalone frontend and uses the same `gh-pages` publisher as GitLab.
+It checks the source commit against the current `master` tip before pushing,
+requests a Pages build and checks the live version and commit. Pushes and
+releases never start this workflow.
+
+For initial setup, the workflow creates the `gh-pages` branch if needed.
+If the deploy job reports a different publishing source, select **Settings →
+Pages → Deploy from a branch → gh-pages → /docs**, save and rerun that job.
 
 ## Runners and retained candidates
 
@@ -254,8 +265,11 @@ server or require a Sonar credential.
 For local use run `bash /path/to/myscoutee-ci/scripts/go-coverage.sh` from
 the module root with its usual Go workspace. For a pinned Server or Template
 checkout, `bash /path/to/myscoutee-ci/scripts/go-server.sh --coverage MODULE`
-sets up the same Base version as the release build. This mode skips service
-integration tests and binary packaging.
+sets up the same Base version as the release build. Coverage skips E2E and
+binary packaging, even when service ports are set. Use `--e2e` to run only
+`TestE2E*` under the `e2e` build tag. The backend requires loopback ports
+`MYSCOUTEE_TEST_MONGO_PORT` and `MYSCOUTEE_TEST_REDIS_PORT` for disposable
+services. Never use application databases for these tests.
 
 The first run produces Go test events and a native coverage profile under
 `build/sonar`. The second uses Go's temporary source overlay to measure

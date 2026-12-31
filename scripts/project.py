@@ -507,8 +507,7 @@ class Project:
             self.test()
             self.npm(self.frontend_dir,'run','build:prod')
             # Pages reflects the released source version, not the next candidate.
-            self.cmd('npm','--prefix',self.frontend_dir,'run','build:github',
-                env=dict(os.environ,MYSCOUTEE_VERSION=self.release['previous']))
+            self.build_pages(self.release['previous'])
         elif self.base_matrix:
             directory=self.state/'base-distribution'
             self.cmd('python3','config/packaging/packages.py','collect','--output',directory)
@@ -680,7 +679,7 @@ class Project:
                 for path in self.root.glob(pattern):
                     if path.is_file(): shutil.copy2(path,self.dist/path.name)
         elif self.kind=='frontend':
-            self.cmd('tar','-czf',self.dist/(self.name+'-'+version+'-pages.tar.gz'),'-C',self.frontend_dir+'/docs','.')
+            self.package_pages()
         elif self.kind in ('source','legacy-source','ci'):
             self.cmd('git','archive','--format=tar.gz','--prefix='+self.name+'-'+version+'/',
                      '-o',self.dist/(self.name+'-'+version+'.tar.gz'),'HEAD')
@@ -1264,7 +1263,29 @@ class Project:
         self.packaging_command('verify','--','--url',required('LAB_VERIFY_URL'),
                                '--expected-version',self.release['version'],*options)
 
-    def pages_commit(self, parent):
+    def build_pages(self, version):
+        self.cmd('npm','--prefix',self.frontend_dir,'run','build:github',
+            env=dict(os.environ,MYSCOUTEE_VERSION=version))
+
+    def package_pages(self):
+        self.cmd('tar','-czf',self.dist/(self.name+'-'+self.release['version']+'-pages.tar.gz'),
+                 '-C',self.frontend_dir+'/docs','.')
+
+    def github_pages_candidate(self):
+        """Use the selected master checkout, without preparing a new release."""
+        if (required('GITHUB_EVENT_NAME')!='workflow_dispatch' or required('GITHUB_REF')!='refs/heads/master'
+                or required('CI_DEFAULT_BRANCH')!='master'
+                or required('GITHUB_REPOSITORY')!=self.spec['variables']['LAB_GITHUB_REPOSITORY']
+                or self.name not in ('myscoutee-frontend','myscoutee-template')):
+            raise ValueError('Run GitHub Pages manually from master in the frontend owner')
+        source=required('GITHUB_SHA')
+        if self.cmd('git','rev-parse','HEAD',capture=True)!=source:
+            raise ValueError('The checkout differs from the selected commit')
+        version=json.loads((self.root/self.frontend_dir/'package.json').read_text())['version']
+        if not VERSION.fullmatch(version): raise ValueError('Invalid frontend version')
+        self.release={'version':version,'source':source,'pipeline':required('GITHUB_RUN_ID')}
+
+    def pages_commit(self, parent, *, verify_demo=False):
         """Commit only the built docs from the recorded archive, in this checkout."""
         content=self.state/'pages-content'
         if content.exists(): shutil.rmtree(content)
@@ -1272,6 +1293,13 @@ class Project:
         docs.mkdir(parents=True)
         with tarfile.open(self.dist/(self.name+'-'+self.release['version']+'-pages.tar.gz')) as archive:
             archive.extractall(docs,filter='data')
+        if verify_demo:
+            stamp=json.loads((docs/'app-version.json').read_text())
+            base='/'+self.name+'/'
+            if (stamp.get('version')!=self.release['version'] or stamp.get('gitSha')!=self.release['source'][:12]
+                    or f'<base href="{base}"' not in (docs/'index.html').read_text()
+                    or f"location.replace('{base}')" not in (docs/'404.html').read_text()):
+                raise ValueError('Pages version, commit or project path differs from the selected source')
         index=self.state/'pages.index'
         index.unlink(missing_ok=True)
         env=dict(os.environ,GIT_INDEX_FILE=str(index))
@@ -1293,10 +1321,13 @@ class Project:
         arguments+=['-m',message]
         return self.cmd(*arguments,capture=True,env=commit_env)
 
-    def pages(self):
-        if self.kind!='frontend': raise ValueError('Pages requires a frontend candidate')
+    def pages(self, *, github_dispatch=False):
+        if github_dispatch:
+            self.github_pages_candidate()
+        elif self.kind!='frontend':
+            raise ValueError('Pages requires a frontend candidate')
         self.verify_artifacts()
-        repository=required('LAB_GITHUB_REPOSITORY')
+        repository=required('GITHUB_REPOSITORY' if github_dispatch else 'LAB_GITHUB_REPOSITORY')
         if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repository): raise ValueError('Invalid GitHub repository')
         required('GH_TOKEN')
         from github_cli import ensure
@@ -1323,7 +1354,7 @@ class Project:
                     '+refs/heads/'+branch+':refs/remotes/pages/'+branch,env=env)
                 if self.cmd('git','rev-parse','refs/remotes/pages/'+branch,capture=True)!=parent:
                     raise ValueError('Pages branch advanced during preparation')
-            commit=self.pages_commit(parent)
+            commit=self.pages_commit(parent,verify_demo=github_dispatch)
             changed=commit!=parent
             if changed:
                 self.cmd('git','-c','credential.helper=','push',remote,
@@ -1331,15 +1362,18 @@ class Project:
             settings=self.github_api('GET','repos/'+repository+'/pages')
             source={'branch':branch,'path':'/docs'}
             settings_changed=settings.get('build_type')!='legacy' or settings.get('source')!=source
+            if github_dispatch and settings_changed:
+                raise ValueError('Select gh-pages and /docs in Settings > Pages, then re-run the deployment job')
             if settings_changed:
                 self.github_api('PUT','repos/'+repository+'/pages',{'build_type':'legacy','source':source})
                 settings=self.github_api('GET','repos/'+repository+'/pages')
             if settings.get('build_type')!='legacy' or settings.get('source')!=source:
                 raise ValueError('GitHub Pages did not accept the permanent docs branch')
-            if changed or settings_changed:
+            request_build=changed or settings_changed or github_dispatch
+            if request_build:
                 self.github_api('POST','repos/'+repository+'/pages/builds')
             (self.state/'pages.json').write_text(json.dumps({'repository':repository,'ref':branch,
-                'commit':commit,'status':'build_requested' if changed or settings_changed else 'unchanged'},indent=2)+'\n')
+                'commit':commit,'status':'build_requested' if request_build else 'unchanged'},indent=2)+'\n')
             print('Permanent gh-pages/docs branch is current; GitHub Pages deployment is asynchronous.')
         finally: helper.unlink()
 
