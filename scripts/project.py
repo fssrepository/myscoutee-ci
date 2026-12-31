@@ -12,6 +12,7 @@ import subprocess
 import sys
 import shutil
 import tarfile
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -758,8 +759,9 @@ class Project:
         policy=json.loads((self.root/'config/packaging/release-project.json').read_text())
         deb=self.dist/self.deb_name(policy['packageName'], self.server_suffix())
         if not deb.exists():
+            services=required('LAB_PARTIAL_SERVICES') if self.release['delivery']=='partial' else ''
             self.cmd('npm','--prefix','config/packaging','run','release','--','build-debian-release',
-                     env=dict(os.environ,BUILD_ARTIFACTS='false'))
+                     env=dict(os.environ,BUILD_ARTIFACTS='false',MYSCOUTEE_PARTIAL_SERVICES=services))
         checksum=deb.with_suffix('.deb.sha256')
         if checksum.read_text().strip()!=f'{digest(deb)}  {deb.name}':
             raise ValueError('Debian package checksum does not match the selected release')
@@ -790,12 +792,26 @@ class Project:
                  '-in',inventory,'-out',self.dist/'partial-SHA256SUMS.sig')
         self.record_artifacts()
 
+    def verify_nginx_config(self, image_id):
+        # Exercise the production entrypoint, including maps supplied by the
+        # pinned base. No host ports, deployment secrets or backend are needed.
+        with tempfile.TemporaryDirectory() as directory:
+            keys=Path(directory)
+            self.cmd('openssl','req','-x509','-nodes','-newkey','rsa:2048','-days','1',
+                     '-subj','/CN=localhost','-out',keys/'nginx.crt','-keyout',keys/'nginx-nopass.key',
+                     stderr=subprocess.DEVNULL)
+            self.cmd('docker','run','--rm','--network','none','-e','NGINX_CONFIG_TEST_ONLY=true',
+                     '-v',str(keys)+':/etc/nginx/keys:ro',
+                     '-v',str(self.root/'config/nginx/operator')+':/etc/nginx/myscoutee-operator:ro',image_id)
+
     def capture_application_images(self):
         policy=json.loads((self.root/'config/packaging/release-project.json').read_text())
         compose=json.loads(self.cmd('docker','compose','-f','docker-compose-prod.yml',
             'config','--no-env-resolution','--format','json',cwd=self.root/'server',capture=True))
         images=[]
+        selected=required('LAB_PARTIAL_SERVICES').split(',') if self.release.get('delivery')=='partial' else None
         for item in policy['images']:
+            if selected is not None and item['service'] not in selected: continue
             suffix=self.server_suffix() if item['service']=='server' else ''
             ref=item['repository']+':'+self.release['version']+suffix+'-'+item['tagSuffix']
             service=compose['services'].get(item['service'])
@@ -815,6 +831,8 @@ class Project:
                 self.cmd('docker','pull',source)
                 self.cmd('docker','tag',source,ref)
             image_id=self.cmd('docker','image','inspect','--format','{{.Id}}',ref,capture=True)
+            if item['service']=='nginx':
+                self.verify_nginx_config(image_id)
             image={'reference':ref,'imageId':image_id,'service':item['service']}
             if source: image['source']=source
             images.append(image)

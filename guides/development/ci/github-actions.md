@@ -83,34 +83,25 @@ runs on a GitHub-hosted Linux runner. The backend and template each pin this
 workflow and invoke it manually from master. Enter the version without the
 leading v. The corresponding tag must point to the exact master commit.
 
-For `x.y.0`, the workflow uses the product's locked packaging tools, verifies
-the tagged web and server inputs, and bundles all managed images. The release
-job verifies the tag and checksum, then attaches the DEB and its SHA-256 file
-to the GitHub release. Existing assets are preserved. Installation still
-requires a signed release manifest from the trusted signing host.
+Both release types use the same product DEB builder, input checks and GitHub
+Release job. The release has one DEB and its SHA-256 checksum. The body comes
+from `guides/development/releases/v<version>.md` in the tag when present.
+Otherwise GitHub generates the notes. Existing assets are preserved.
 
-For a patch, the selected images and client tools follow the partial update
-flow. The server and application image labels use the same `x.y.0` base.
-Deployment accepts that base in any supported server language. When the
-installed DEB is older, the deployer checks each selected service before
-backup or migration. Its running image must match a completed partial update
-on the same major and minor version as the target. For example, the original
-`1.6.1` hotfix allows `1.6.2` without listing `1.5.0` on new images.
+An `x.y.0` DEB bundles every managed image. A patch includes only the selected
+service images and retains the other image settings on the target. It needs an
+existing installation on that release line. An older installed DEB can qualify
+through an already applied image update. The installer checks the retained
+images before stopping the old stack. The DEB includes the client tools,
+migration chain and seeds. The runner checks the declared migration before
+publishing. No separate partial archive is needed.
 
-Set `GHCR_TOKEN` in the product repository's `ghcr-publish` environment.
-Restrict that environment to the master branch. Pass only this named secret
-to the reusable workflow. Before building, it checks that the token belongs
-to the publishing account and has the `write:packages` scope. The account
-also needs write access to both packages. The automatic repository token
-reads dependencies only. A missing publishing token stops the job.
-
-The trusted deployment host verifies the release and signs the partial inventory
-before running scripts/deploy.sh and scripts/verify-remote.sh for Netcup.
-For local runs, create each candidate under the application's `.local/deploy/`
-and pass the same candidate directory to both scripts. The local adapter uses
-`.local/deploy/lab`. Isolated CI workspaces keep their existing `.lab` paths.
-Keep SSH credentials and release signing keys on that host. This path leaves
-the GitLab laboratory scheduler and the installed Debian package unchanged.
+On the trusted deployment host, verify the checksum and sign the downloaded
+DEB with the client tools extracted from that same DEB. Use the existing DEB
+installer for both types. Keep the signing key and SSH configuration on the
+trusted host. Use the same application `.local/deploy/` candidate directory for
+`scripts/deploy.sh` and `scripts/verify-remote.sh`. The GitLab scheduler and
+image-only deployment jobs are independent of GitHub Actions.
 
 ### Mobile releases
 

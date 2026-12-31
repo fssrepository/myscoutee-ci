@@ -823,6 +823,39 @@ class CandidateTests(unittest.TestCase):
                     candidate.deploy()
                 command.assert_not_called()
 
+    def test_partial_deb_captures_only_the_selected_services_for_both_products(self):
+        for name in ('myscoutee','myscoutee-template'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory, patch.dict(
+                    os.environ,{'CI_PROJECT_DIR':directory,'CI_PROJECT_NAME':name,'LAB_PARTIAL_SERVICES':'server,nginx'},clear=True):
+                project=Project()
+                project.release={'version':'1.6.2','delivery':'partial'}
+                policy=project.root/'config/packaging/release-project.json'
+                policy.parent.mkdir(parents=True)
+                policy.write_text(json.dumps({'packageName':name,'images':[
+                    {'service':s,'repository':name+'-'+s,'tagSuffix':'prod'} for s in ('nginx','server','minio')]}))
+                file=project.dist/f'{name}_1.6.2-go_amd64.deb'
+                checked=[]
+                def execute(*args,**kwargs):
+                    if args[:2]==('docker','compose'): return '{"services":{}}'
+                    if args[:3]==('docker','image','inspect'): return 'sha256:'+'a'*64
+                    if args[:2]==('openssl','req'): return
+                    if args[:2]==('docker','run'):
+                        self.assertIn('NGINX_CONFIG_TEST_ONLY=true',args)
+                        self.assertEqual(args[args.index('--network')+1],'none')
+                        checked.append(args[-1])
+                        return
+                    self.assertEqual(args[-1], 'build-debian-release')
+                    self.assertEqual(kwargs['env']['MYSCOUTEE_PARTIAL_SERVICES'],'server,nginx')
+                    file.write_bytes(b'package')
+                    file.with_suffix('.deb.sha256').write_text(f'{digest(file)}  {file.name}\n')
+                with patch.object(project,'cmd',side_effect=execute), patch.object(project,'server_suffix',return_value='-go'):
+                    project.capture_application_images()
+                    self.assertEqual(checked,['sha256:'+'a'*64])
+                    self.assertEqual([x['service'] for x in json.loads((project.state/'images.json').read_text())],['nginx','server'])
+                    project.record_artifacts()
+                    project.deb()
+                    self.assertEqual(project.github_release_assets(),[file,file.with_suffix('.deb.sha256')])
+
     def test_application_deb_uses_existing_images_and_checks_the_selected_file(self):
         for name,package in [('myscoutee','myscoutee'),('myscoutee-template','myscoutee-template')]:
             for language in ('go','rust','java'):

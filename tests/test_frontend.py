@@ -112,6 +112,20 @@ class FrontendTests(unittest.TestCase):
                     snapshot.assert_not_called()
                     run.assert_any_call('npm', 'run', 'build:prod', cwd=web)
 
+    def test_skip_frontend_tests_only_skips_npm_test(self):
+        packages = {'node_modules/@fssrepository/myscoutee-components': {'version': '1.6.2-angular'}}
+        (app.WEB / 'package-lock.json').write_text(json.dumps({'packages': packages}))
+        (app.WEB / 'prod').mkdir()
+        for path in ('package.json', 'prod/app-version.json'):
+            (app.WEB / path).write_text('{"version":"1.6.2"}')
+        for value in ('true', 'false', ''):
+            with self.subTest(value=value), patch.dict(os.environ, SKIP_FRONTEND_TESTS=value), \
+                    patch.object(app, 'command') as run:
+                app.web('1.6.2', True, True)
+                expected = ['ci', 'run'] if value == 'true' else ['ci', 'test', 'run']
+                self.assertEqual([c.args[1] for c in run.call_args_list if c.args[0] == 'npm'], expected)
+                run.assert_any_call('npm', 'run', 'build:prod', cwd=app.WEB)
+
     def test_angular_test_failure_stops_production_build(self):
         packages = {'node_modules/@fssrepository/myscoutee-components': {'version': '1.6.1'}}
         (app.WEB / 'package-lock.json').write_text(json.dumps({'packages': packages}))

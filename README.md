@@ -106,7 +106,14 @@ The manual release publishes versioned files and images to GitLab and GitHub/GHC
 Template server, frontend owners and payment simulator run their unit tests
 before packaging. The standalone server workflow on GitHub also runs the
 Go E2E suite in a separate step with disposable MongoDB and Redis services.
-Provider requests use test responses. No merchant credentials are required. The separate GitLab test job
+Provider requests use test responses. No merchant credentials are required.
+
+For a repeat GitHub build, set the calling repository's Actions variable
+`SKIP_FRONTEND_TESTS` to `true` to skip `npm test` in the frontend workflow.
+Installation, production builds and Android checks still run. Set it to
+`false` or remove it to restore the default test run.
+
+The separate GitLab test job
 remains manual.
 The application build packages a full DEB for each `x.y.0` candidate.
 Use the manual `package:deb` job to request a full installer for a patch.

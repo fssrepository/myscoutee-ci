@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Release identity belongs to the pipeline, not to mutable dependency tags."""
+import json
+from pathlib import Path
 import re
 
 VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z')
@@ -30,6 +32,16 @@ def package_base(version):
     return f'{match[1]}.{match[2]}.0'
 
 
+def release_title(version):
+    spec = json.loads(Path('config/ci/project.json').read_text())
+    name = spec.get('release_name') or spec.get('project')
+    if not VERSION.fullmatch(version):
+        raise ValueError('Expected a stable SemVer')
+    if not isinstance(name, str) or not name.strip() or name.splitlines() != [name]:
+        raise ValueError('Expected a single-line project name')
+    return f'{name} {version}'
+
+
 def plan(baseline, tags, title):
     kind = release_kind(title)
     if kind is None:
@@ -45,4 +57,7 @@ def plan(baseline, tags, title):
 
 if __name__ == '__main__':
     import sys
-    print(package_base(sys.argv[1]))
+    if sys.argv[1] == '--title':
+        print(release_title(sys.argv[2]))
+    else:
+        print(package_base(sys.argv[1]))

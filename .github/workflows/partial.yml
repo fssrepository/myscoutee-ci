@@ -9,9 +9,6 @@ on:
       services:
         type: string
         default: server,nginx
-    secrets:
-      GHCR_TOKEN:
-        required: true
 
 permissions:
   contents: read
@@ -25,6 +22,7 @@ jobs:
     outputs:
       revision: ${{ steps.source.outputs.revision }}
       delivery: ${{ steps.source.outputs.delivery }}
+      title: ${{ steps.metadata.outputs.title }}
     environment: ghcr-publish
     concurrency:
       group: partial-${{ github.repository }}
@@ -64,6 +62,8 @@ jobs:
           if [[ "$MYSCOUTEE_VERSION" == "$base" ]]; then
             delivery=deb
             echo "LAB_PARTIAL_SERVICES=server,nginx" >> "$GITHUB_ENV"
+          else
+            echo "MYSCOUTEE_PARTIAL_SERVICES=$LAB_PARTIAL_SERVICES" >> "$GITHUB_ENV"
           fi
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
           echo "delivery=$delivery" >> "$GITHUB_OUTPUT"
@@ -98,54 +98,21 @@ jobs:
           front="$(release_frontend_directory "$PWD")"
           echo "MYSCOUTEE_FRONTEND_DIR=$front" >> "$GITHUB_ENV"
           echo "FRONTEND=$front" >> "$GITHUB_ENV"
-          if [[ "$LAB_PARTIAL_SERVICES" == server ]]; then exit 0; fi
           if ! jq -e .frontend config/ci/project.json >/dev/null; then
             test "$(jq -er .version "$front/package.json")" = "$MYSCOUTEE_VERSION"
           fi
           # With source available the nginx checker also reads Base's static
           # routes. Install the lock without compiling another web bundle.
-          if [[ -f "$front/package-lock.json" && -d server/app/java/src/main/java ]]; then
+          if [[ -f "$front/package-lock.json" ]]; then
             npm --prefix "$front" ci --ignore-scripts --no-audit --no-fund
-            echo "CHECK_ROUTES=true" >> "$GITHUB_ENV"
           fi
       - name: Verify and stage published release inputs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          local_services="$LAB_PARTIAL_SERVICES"
-          args=()
-          if [[ "$DELIVERY" == deb ]]; then
-            # The package audit compares the executable and web assets against both owners.
-            local_services=
-          elif [[ "$SERVER_LANGUAGE" == go && "$EMBEDDED_SERVER" == false ]]; then
-            args=(--server-image "$RUNNER_TEMP/owner-images.json")
-            local_services="${local_services#server}"
-            local_services="${local_services#,}"
-          fi
-          python3 .lab/library/scripts/release_inputs.py "$MYSCOUTEE_VERSION" "$GITHUB_REPOSITORY" "$FRONTEND" "$SERVER_LANGUAGE" --services "$LAB_PARTIAL_SERVICES" "${args[@]}"
-          echo "LOCAL_SERVICES=$local_services" >> "$GITHUB_ENV"
-      - name: Check GHCR publishing credentials before the build
-        if: env.LOCAL_SERVICES != ''
-        env:
-          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
-        shell: python
-        run: |
-          import http.client, json, os
-          token = os.environ.get("GHCR_TOKEN")
-          if not token:
-              raise SystemExit("Set GHCR_TOKEN in the product's ghcr-publish environment.")
-          github = http.client.HTTPSConnection("api.github.com", timeout=20)
-          github.request("GET", "/user", headers={"Authorization": "Bearer " + token, "User-Agent": "myscoutee-ci"})
-          response = github.getresponse()
-          if response.status != 200:
-              raise SystemExit(f"GitHub could not validate GHCR_TOKEN (HTTP {response.status}).")
-          if json.load(response)["login"].lower() != os.environ["GITHUB_REPOSITORY_OWNER"].lower():
-              raise SystemExit("GHCR_TOKEN belongs to a different package owner.")
-          scopes = response.getheader("X-OAuth-Scopes", "")
-          if "write:packages" not in {scope.strip() for scope in scopes.split(",")}:
-              raise SystemExit("GHCR_TOKEN needs the write:packages scope.")
-          print("GHCR_TOKEN verified for the package owner with write:packages.")
+          # Both DEBs audit the installed executable against the tagged owner binary.
+          python3 .lab/library/scripts/release_inputs.py "$MYSCOUTEE_VERSION" "$GITHUB_REPOSITORY" "$FRONTEND" "$SERVER_LANGUAGE" --services "$LAB_PARTIAL_SERVICES"
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         if: env.SERVER_LANGUAGE == 'go' && env.EMBEDDED_SERVER == 'true'
         with:
@@ -154,7 +121,7 @@ jobs:
       - name: Build production assets and run application tests
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          BUILD_IMAGES: ${{ env.DELIVERY == 'deb' && 'true' || 'false' }}
+          BUILD_IMAGES: 'true'
           BUILD_FRONTEND: 'false'
         run: |
           set -euo pipefail
@@ -169,97 +136,56 @@ jobs:
           touch server/.env.secrets
           npm --prefix config/packaging run release -- build-production
           if [[ "$SERVER_LANGUAGE" == java ]]; then (cd server/app/java && ./gradlew :standardTest); fi
-          if [[ "$DELIVERY" == partial ]]; then npm --prefix config/packaging run client-tools; fi
-      - name: Bundle the full application using the GitLab packaging adapter
-        if: env.DELIVERY == 'deb'
+      - name: Verify the data migration declared for this patch
+        if: env.DELIVERY == 'partial'
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          migration="$(jq -r '.partialData.requiredMigration // empty' config/packaging/release/settings.json)"
+          [[ "$migration" == "$MYSCOUTEE_VERSION/"* ]] || exit 0
+          test -f "config/packaging/migrations/$migration"
+          npm --prefix config/packaging run release -- package-partial-release-data "$RUNNER_TEMP/partial-data"
+          (cd "$RUNNER_TEMP/partial-data" && sha256sum --check --strict --quiet SHA256SUMS)
+      - name: Package and verify the full or partial DEB
         run: |
           set -euo pipefail
           export CI_PROJECT_NAME="${GITHUB_REPOSITORY##*/}"
-          jq -n --arg version "$MYSCOUTEE_VERSION" '{version:$version,delivery:"deb"}' > .lab/plan.json
-          PYTHONPATH=.lab/library/scripts python3 - <<'PY'
+          jq -n --arg version "$MYSCOUTEE_VERSION" --arg delivery "$DELIVERY" '{version:$version,delivery:$delivery}' > .lab/plan.json
+          PYTHONPATH=.lab/library/scripts python3 - <<'PYTHON'
           from project import Project
           project = Project()
           project.capture_application_images()
           project.record_artifacts()
           project.deb()
-          PY
-      - uses: actions/upload-artifact@v4
-        if: env.DELIVERY == 'deb'
+          PYTHON
+      - name: Read the tagged project's release name and notes
+        id: metadata
+        run: |
+          set -euo pipefail
+          spec=config/ci/project.json
+          title=$(python3 .lab/library/scripts/version.py --title "$MYSCOUTEE_VERSION")
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+          notes=$(jq -r --arg version "$MYSCOUTEE_VERSION" '(.release_notes // "") | sub("\\{version\\}"; $version)' "$spec")
+          if [[ -n "$notes" ]]; then [[ "$notes" == guides/*.md && "$notes" != *..* && ! -L "$notes" ]]; fi
+          if [[ -s "$notes" ]]; then cp "$notes" "$MYSCOUTEE_DIST_DIR/release-notes.md"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: deb-${{ inputs.version }}
           path: |
             ${{ env.MYSCOUTEE_DIST_DIR }}/*.deb
             ${{ env.MYSCOUTEE_DIST_DIR }}/*.deb.sha256
-          if-no-files-found: error
-          retention-days: 14
-      - name: Build the selected images
-        if: env.LOCAL_SERVICES != ''
-        run: |
-          set -euo pipefail
-          if [[ "$LAB_PARTIAL_SERVICES" == server,nginx || "$LAB_PARTIAL_SERVICES" == server,nginx,minio ]]; then
-            test -s "$FRONTEND/prod/app-version.json"
-            cp "$FRONTEND/prod/app-version.json" "$MYSCOUTEE_DIST_DIR/"
-            if [[ "${CHECK_ROUTES:-}" == true ]]; then
-              MYSCOUTEE_PACKAGING_PROJECT_ROOT="$PWD" python3 "$PACKAGING/release/build/render-nginx-routes.py" --check
-            else
-              # A distribution-only checkout serves the tagged application policy.
-              git ls-files --error-unmatch config/nginx/http/public-routes.map
-              grep -Fxq '"/" 1;' config/nginx/http/public-routes.map
-            fi
-          fi
-          IFS=, read -ra services <<< "$LOCAL_SERVICES"
-          docker compose -f server/docker-compose-prod.yml build "${services[@]}"
-      - uses: fssrepository/myscoutee-ci/.github/actions/ghcr@0f6ecd6dcd11a786691ba5305d6ef76d8d0c68b1
-        if: env.LOCAL_SERVICES != ''
-      - name: Publish with the package publisher and pull back the selected images
-        if: env.LOCAL_SERVICES != ''
-        env:
-          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
-        run: |
-          set -euo pipefail
-          test "$(git ls-remote origin "refs/tags/v$MYSCOUTEE_VERSION" | cut -f1)" = "$(git rev-parse HEAD)"
-          # Restrict the publisher's inventory without changing the product or the client archive.
-          scope="$RUNNER_TEMP/partial-policy/config/packaging"
-          mkdir -p "$scope/release"
-          cp config/packaging/release/settings.json "$scope/release/"
-          jq -e --arg services "$LOCAL_SERVICES" '
-            ($services | split(",")) as $selected |
-            .images |= map(select(.service | IN($selected[]))) |
-            select((.images | map(.service) | sort) == ($selected | sort))' \
-            config/packaging/release-project.json > "$scope/release-project.json"
-          MYSCOUTEE_PACKAGING_PROJECT_ROOT="$RUNNER_TEMP/partial-policy" bash .lab/library/scripts/publish-images.sh
-      - name: Assemble the verified partial inventory
-        if: env.DELIVERY == 'partial'
-        run: |
-          set -euo pipefail
-          test "$(git ls-remote origin "refs/tags/v$MYSCOUTEE_VERSION" | cut -f1)" = "$(git rev-parse HEAD)"
-          inventory="$MYSCOUTEE_DIST_DIR/published-images.json"
-          if [[ "$SERVER_LANGUAGE" == go && "$EMBEDDED_SERVER" == false ]]; then
-            if [[ -z "$LOCAL_SERVICES" ]]; then
-              cp "$RUNNER_TEMP/owner-images.json" "$inventory"
-            else
-              jq -s '.[0] | .images += $owner[0].images' --slurpfile owner "$RUNNER_TEMP/owner-images.json" "$inventory" > "$inventory.tmp"
-              mv "$inventory.tmp" "$inventory"
-            fi
-          fi
-          jq -e --arg services "$LAB_PARTIAL_SERVICES" '(.images | map(.service) | sort) == ($services | split(",") | sort)' "$inventory"
-          jq -r '.images[].digest' "$MYSCOUTEE_DIST_DIR/published-images.json" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        if: env.DELIVERY == 'partial'
-        with:
-          name: partial-${{ inputs.version }}
-          path: ${{ env.MYSCOUTEE_DIST_DIR }}/
+            ${{ env.MYSCOUTEE_DIST_DIR }}/release-notes.md
           if-no-files-found: error
           retention-days: 14
 
   release-deb:
     needs: publish
-    if: needs.publish.outputs.delivery == 'deb'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: deb-${{ inputs.version }}
           path: dist
@@ -268,6 +194,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           REVISION: ${{ needs.publish.outputs.revision }}
+          TITLE: ${{ needs.publish.outputs.title }}
         run: |
           set -euo pipefail
           cd dist
@@ -280,6 +207,11 @@ jobs:
           sha256sum -- "$file" | cmp - "$file.sha256"
           if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" -R "$GITHUB_REPOSITORY" "$file" "$file.sha256"
+            notes=()
+            if [[ -s release-notes.md ]]; then notes=(--notes-file release-notes.md); fi
+            gh release edit "$tag" -R "$GITHUB_REPOSITORY" --title "$TITLE" "${notes[@]}"
           else
-            gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --title "$tag" --notes "" "$file" "$file.sha256"
+            notes=(--generate-notes)
+            if [[ -s release-notes.md ]]; then notes=(--notes-file release-notes.md); fi
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --title "$TITLE" "${notes[@]}" "$file" "$file.sha256"
           fi

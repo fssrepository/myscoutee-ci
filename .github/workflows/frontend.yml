@@ -33,6 +33,7 @@ jobs:
       revision: ${{ steps.plan.outputs.revision }}
       version: ${{ steps.plan.outputs.version }}
       publish: ${{ steps.plan.outputs.publish }}
+      title: ${{ steps.metadata.outputs.title }}
     steps:
       - &checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -70,10 +71,17 @@ jobs:
           node-version-file: ${{ env.APP }}/${{ env.FRONTEND_FRAMEWORK }}/.nvmrc
           registry-url: https://npm.pkg.github.com
           scope: '@fssrepository'
+      - id: metadata
+        if: env.DELEGATED != 'true' && github.ref_type == 'tag' && github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          title=$(python3 .lab/library/scripts/version.py --title "$MYSCOUTEE_VERSION")
+          echo "title=$title" >> "$GITHUB_OUTPUT"
       - id: plan
         if: env.DELEGATED != 'true'
         env:
           NODE_AUTH_TOKEN: ${{ github.token }}
+          SKIP_FRONTEND_TESTS: ${{ vars.SKIP_FRONTEND_TESTS }}
         run: |
           set -euo pipefail
           flags=()
@@ -194,11 +202,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REVISION: ${{ needs.build.outputs.revision }}
+          TITLE: ${{ needs.build.outputs.title }}
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$REVISION"
           if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" build/distribution/*
           else
-            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes "" build/distribution/*
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --title "${TITLE:?}" --notes "" build/distribution/*
           fi
