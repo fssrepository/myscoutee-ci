@@ -17,8 +17,8 @@
     "type": "java-base",
     "frontend_snapshots": {
       "components": {
-        "angular": "599e881579805a7012bddda28b85055cb1122d4f",
-        "react": "e04e1bd2352d822065fec0c5e14be27dab327d85"
+        "angular": "51926f555cd694c733980441aa444b72bfd8d3b4",
+        "react": "51926f555cd694c733980441aa444b72bfd8d3b4"
       }
     },
     "depends_on": [
@@ -121,7 +121,7 @@
     },
     "release_notes": "guides/releases/v{version}.md",
     "release_name": "MyScoutee Frontend",
-    "base_snapshot": "2c3ee51429b6beebb063cd2e4570f51caeb0bf2e"
+    "base_snapshot": "8c588e1f2224d2858be82b1b5fb19bbb4d14efb0"
   },
   "myscoutee": {
     "type": "application",
@@ -194,7 +194,7 @@
         "android"
       ]
     },
-    "base_snapshot": "2c3ee51429b6beebb063cd2e4570f51caeb0bf2e"
+    "base_snapshot": "8c588e1f2224d2858be82b1b5fb19bbb4d14efb0"
   },
   "myscoutee-client": {
     "type": "java-client",
